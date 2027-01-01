@@ -355,6 +355,48 @@ export const router = express.Router();
     assert.strictEqual(arch.modules[0].inferredLayer.classificationType, "non_application");
   });
 
+  // 12. Multi-Ecosystem Package Roots & Evidence-Gated Entry Points
+  await runAsyncTest("Detects multi-ecosystem package roots and gates entry points away from tests/utils", async () => {
+    const manifestModMap = discoverModules([
+      { relativePath: "php-app/composer.json", language: "JSON", fileCategory: "config" },
+      { relativePath: "android-app/build.gradle.kts", language: "Kotlin", fileCategory: "config" },
+      { relativePath: "ios-app/Package.swift", language: "Swift", fileCategory: "config" },
+      { relativePath: "dotnet-api/Api.csproj", language: "XML", fileCategory: "config" },
+    ]);
+    assert.strictEqual(manifestModMap.get("php-app").isPackageRoot, true);
+    assert.strictEqual(manifestModMap.get("android-app").isPackageRoot, true);
+    assert.strictEqual(manifestModMap.get("ios-app").isPackageRoot, true);
+    assert.strictEqual(manifestModMap.get("dotnet-api").isPackageRoot, true);
+
+    const testEnv = createNormalizedEnvelope({
+      fileData: { filename: "user.test.js", extension: ".js", relativePath: "tests/user.test.js", size: 20, bytesRead: 20 },
+      processResult: await processSourceCode({ content: "export const t = 1;", extension: ".js", filename: "user.test.js", originalName: "user.test.js" }),
+    });
+    const utilEnv = createNormalizedEnvelope({
+      fileData: { filename: "helper.js", extension: ".js", relativePath: "src/utils/helper.js", size: 25, bytesRead: 25 },
+      processResult: await processSourceCode({ content: "export function fmt(x) { return x; }", extension: ".js", filename: "helper.js", originalName: "helper.js" }),
+    });
+    const leafEnv = createNormalizedEnvelope({
+      fileData: { filename: "orphan.js", extension: ".js", relativePath: "src/domain/orphan.js", size: 25, bytesRead: 25 },
+      processResult: await processSourceCode({ content: "export function unusedLeaf() { return 1; }", extension: ".js", filename: "orphan.js", originalName: "orphan.js" }),
+    });
+    const workerEnv = createNormalizedEnvelope({
+      fileData: { filename: "cli.js", extension: ".js", relativePath: "src/bin/cli.js", size: 25, bytesRead: 25 },
+      processResult: await processSourceCode({ content: "export function main() { return 0; }", extension: ".js", filename: "cli.js", originalName: "cli.js" }),
+    });
+
+    const repoIndex = buildRepositoryIndex({
+      repositoryId: "repo-entry-precision",
+      name: "Entry Precision Test",
+      files: [testEnv, utilEnv, leafEnv, workerEnv],
+    });
+    const entryPaths = repoIndex.architecture.entryPoints.map((e) => e.relativePath);
+    assert.ok(!entryPaths.includes("tests/user.test.js"), "Test file must not be classified as application entry point");
+    assert.ok(!entryPaths.includes("src/utils/helper.js"), "Utility helper must not be classified as application entry point");
+    assert.ok(!entryPaths.includes("src/domain/orphan.js"), "Isolated leaf file with 0 outgoing edges must not be an entry point");
+    assert.ok(entryPaths.includes("src/bin/cli.js"), "File defining main() symbol must be identified as entry point");
+  });
+
   finish("Step 13 Tests Finished");
 }
 

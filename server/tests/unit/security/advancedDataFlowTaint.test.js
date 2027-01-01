@@ -92,6 +92,55 @@ function branchy(req, mode, db) {
     assert.strictEqual(findings[0].status, "confirmed");
   });
 
+  await runAsyncTest("Compound, dotted early-return, PHP/Python type guards and weak startsWith precision", async () => {
+    const dottedCode = `
+function loadById(req, db) {
+  if (typeof req.query.id !== "number") return;
+  db.query("SELECT * FROM users WHERE id = " + req.query.id);
+}`;
+    const dottedRes = await processSourceCode({ content: dottedCode, extension: ".js", filename: "dotted.js", relativePath: "dotted.js" });
+    assert.strictEqual(dottedRes.taintAnalysis[0].findings[0].status, "sanitized");
+
+    const compoundCode = `
+function checkBoth(req, db) {
+  let a = req.query.a;
+  let b = req.query.b;
+  if (typeof a === "number" && typeof b === "number") {
+    db.query("SELECT * FROM t WHERE a = " + a + " AND b = " + b);
+  }
+}`;
+    const compRes = await processSourceCode({ content: compoundCode, extension: ".js", filename: "compound_guard.js", relativePath: "compound_guard.js" });
+    assert.strictEqual(compRes.taintAnalysis[0].findings[0].status, "sanitized");
+
+    const weakPrefixCode = `
+const fs = require("fs");
+function readWeak(req) {
+  const p = req.query.file;
+  if (!p.startsWith("/")) return;
+  fs.readFile(p);
+}`;
+    const weakRes = await processSourceCode({ content: weakPrefixCode, extension: ".js", filename: "weak_prefix.js", relativePath: "weak_prefix.js" });
+    assert.strictEqual(weakRes.taintAnalysis[0].findings[0].status, "confirmed", "Weak '/' startsWith must NOT neutralize path_traversal");
+
+    const mixedOperandCode = `
+function mixedOperands(req, db) {
+  const q = escapeHtml(req.query.a) + customWrap(req.query.b);
+  db.query(q);
+}`;
+    const mixedRes = await processSourceCode({ content: mixedOperandCode, extension: ".js", filename: "mixed_ops.js", relativePath: "mixed_ops.js" });
+    assert.strictEqual(mixedRes.taintAnalysis[0].findings[0].status, "confirmed", "escapeHtml only neutralizes xss, so SQL sink remains confirmed");
+
+    const phpGuardCode = `<?php
+function safePhp($pdo) {
+  $id = $_GET['id'];
+  if (is_numeric($id)) {
+    $pdo->query("SELECT * FROM users WHERE id = " . $id);
+  }
+}`;
+    const phpRes = await processSourceCode({ content: phpGuardCode, extension: ".php", filename: "guard.php", relativePath: "guard.php" });
+    assert.strictEqual(phpRes.taintAnalysis[0].findings[0].status, "sanitized");
+  });
+
   finish();
 }
 

@@ -252,11 +252,12 @@ function analyzeSymbolImpact({ changedSymbols = [], repositoryIndex, maxDepth = 
   const visited = new Set();
 
   for (const sym of changedSymbols) {
-    visited.add(sym);
     const symObj = lookupSymbol(sym);
     const symName = symObj ? symObj.name : sym;
+    const seedId = symObj ? symObj.id : sym;
+    visited.add(seedId);
     queue.push({
-      currentSymbolId: symObj ? symObj.id : sym,
+      currentSymbolId: seedId,
       currentSymbolName: symName,
       depth: 0,
       propagationPath: [symName],
@@ -267,12 +268,13 @@ function analyzeSymbolImpact({ changedSymbols = [], repositoryIndex, maxDepth = 
     const { currentSymbolId, currentSymbolName, depth, propagationPath } = queue.shift();
     if (depth >= maxDepth) continue;
 
-    // Incoming calls matching by ID or by name
+    // Incoming calls: exact calleeSymbolId matches PLUS only unresolved/ambiguous name matches
     const callsById = currentSymbolId ? (reverseCallMap.get(currentSymbolId) || []) : [];
     const callsByName = currentSymbolName ? (reverseCallMap.get(`name:${currentSymbolName}`) || reverseCallMap.get(currentSymbolName) || []) : [];
     const allIncomingCalls = [...callsById];
 
     for (const c of callsByName) {
+      if (c.calleeSymbolId && currentSymbolId && c.calleeSymbolId !== currentSymbolId) continue;
       if (!allIncomingCalls.includes(c)) {
         allIncomingCalls.push(c);
       }
@@ -283,9 +285,8 @@ function analyzeSymbolImpact({ changedSymbols = [], repositoryIndex, maxDepth = 
       const callerFile = call.sourceRelativePath || call.callerRelativePath || call.sourceFileId || call.callerFileId || "";
       const callerId = call.callerSymbolId || (callerFile ? `${callerFile}#${callerName}` : callerName);
 
-      if (visited.has(callerId) || visited.has(callerName)) continue;
+      if (visited.has(callerId)) continue;
       visited.add(callerId);
-      visited.add(callerName);
 
       const nextDepth = depth + 1;
       const isDirect = nextDepth === 1;
@@ -421,13 +422,18 @@ function computeBlastRadius({ totalAffectedFiles, totalRepoFiles, totalAffectedM
   let blastRadius = "low";
   let isHighBlastRadius = false;
 
-  if (ratio >= 0.5 || totalAffectedFiles >= 8 || totalAffectedModules >= 4) {
+  if (ratio >= 0.5 || (totalRepoFiles <= 16 && totalAffectedFiles >= 8) || totalAffectedModules >= 4) {
     blastRadius = "critical";
     isHighBlastRadius = true;
-  } else if (ratio >= 0.25 || totalAffectedFiles >= 4 || totalAffectedModules >= 2) {
+  } else if (
+    ratio >= 0.25 ||
+    (totalRepoFiles <= 16 && totalAffectedFiles >= 4) ||
+    totalAffectedModules >= 2 ||
+    (hasCircular && ratio >= 0.15)
+  ) {
     blastRadius = "high";
     isHighBlastRadius = true;
-  } else if (ratio >= 0.1 || totalAffectedFiles >= 2) {
+  } else if (ratio >= 0.1 || (totalRepoFiles <= 12 && totalAffectedFiles >= 2) || hasCircular) {
     blastRadius = "medium";
     isHighBlastRadius = false;
   }
@@ -514,7 +520,10 @@ function analyzeChangeImpact({
     }
   }
 
-  const totalRepoFiles = repositoryIndex?.inventory?.totalFiles || 1;
+  const codeCount = repositoryIndex?.inventory?.codeFiles;
+  const totalRepoFiles = (typeof codeCount === "number" && codeCount > 0)
+    ? codeCount
+    : (repositoryIndex?.inventory?.totalFiles || 1);
   const blastStats = computeBlastRadius({
     totalAffectedFiles: combinedAffectedFilesMap.size,
     totalRepoFiles,

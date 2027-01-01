@@ -222,6 +222,54 @@ async function main() {
     assert(actixPkg && actixPkg.usedInFiles.includes("src/main.rs"));
   });
 
+  await test("External package matching enforces strict Java/C# boundaries and C/C++ header matching", async () => {
+    const pomXml = `<project><dependencies><dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId><version>3.14.0</version></dependency></dependencies></project>`;
+    const csproj = `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Dapper" Version="2.1.35" /></ItemGroup></Project>`;
+    const vcpkg = JSON.stringify({ name: "native-svc", dependencies: ["openssl", "zlib"] });
+
+    const javaFile = await analyzeRepoFile(
+      `import org.apache.commons.lang3.StringUtils;\nimport org.apache.logging.log4j.Logger;\nclass App {}\n`,
+      "src/App.java"
+    );
+    const csFile = await analyzeRepoFile(
+      `using Dapper;\nusing DapperExtensions;\nclass Repo {}\n`,
+      "src/Repo.cs"
+    );
+    const cppFile = await analyzeRepoFile(
+      `#include <openssl/ssl.h>\n#include <zlib.h>\n#include <zlib2.h>\nint main() { return 0; }\n`,
+      "src/main.cpp"
+    );
+
+    const files = await Promise.all([
+      analyzeRepoFile(pomXml, "pom.xml"),
+      analyzeRepoFile(csproj, "App.csproj"),
+      analyzeRepoFile(vcpkg, "vcpkg.json"),
+    ]);
+
+    const index = buildRepositoryIndex({ files: [...files, javaFile, csFile, cppFile] });
+    const edges = index.dependencies.resolvedGraph.edges;
+
+    // Java: org.apache.commons matches exact group; org.apache.logging must stay undeclared (no org.apache.* bleed)
+    const commonsEdge = edges.find((e) => e.targetModule === "org.apache.commons.lang3.StringUtils");
+    const log4jEdge = edges.find((e) => e.targetModule === "org.apache.logging.log4j.Logger");
+    assert(commonsEdge && commonsEdge.manifestStatus === "declared" && commonsEdge.packageRef?.name === "org.apache.commons:commons-lang3");
+    assert(log4jEdge && log4jEdge.manifestStatus === "undeclared");
+
+    // C#: Dapper matches; DapperExtensions does not falsely match Dapper prefix
+    const dapperEdge = edges.find((e) => e.targetModule === "Dapper");
+    const dapperExtEdge = edges.find((e) => e.targetModule === "DapperExtensions");
+    assert(dapperEdge && dapperEdge.manifestStatus === "declared" && dapperEdge.packageRef?.name === "Dapper");
+    assert(dapperExtEdge && dapperExtEdge.manifestStatus === "undeclared");
+
+    // C/C++: openssl/ssl.h & zlib.h match declared vcpkg packages; zlib2.h stays undeclared
+    const sslEdge = edges.find((e) => e.targetModule === "openssl/ssl.h");
+    const zlibEdge = edges.find((e) => e.targetModule === "zlib.h");
+    const zlib2Edge = edges.find((e) => e.targetModule === "zlib2.h");
+    assert(sslEdge && sslEdge.manifestStatus === "declared" && sslEdge.packageRef?.name === "openssl");
+    assert(zlibEdge && zlibEdge.manifestStatus === "declared" && zlibEdge.packageRef?.name === "zlib");
+    assert(zlib2Edge && zlib2Edge.manifestStatus === "undeclared");
+  });
+
   await finish();
 }
 

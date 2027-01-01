@@ -21,7 +21,14 @@ module.exports = {
       languages: LANGS,
       match: {
         nodeKind: "call",
-        patterns: ["cookies().get", "headers().get", "useSearchParams", "searchParams.get"],
+        patterns: [
+          "cookies().get",
+          "headers().get",
+          "useSearchParams",
+          "searchParams.get",
+          "nextUrl.searchParams.get",
+          "nextUrl.searchParams.getAll",
+        ],
         callOnly: true,
       },
     },

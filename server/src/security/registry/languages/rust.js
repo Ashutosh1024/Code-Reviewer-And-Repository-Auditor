@@ -107,7 +107,7 @@ module.exports = [
     match: {
       nodeKind: "call",
       callees: ["parse"],
-      allowBareCall: true,
+      allowAnyReceiver: true,
       excludeFullNames: ["JSON.parse"],
     },
   },

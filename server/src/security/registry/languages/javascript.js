@@ -204,10 +204,22 @@ module.exports = [
     sanitizerContext: "numeric",
     match: {
       nodeKind: "call",
-      callees: ["parseInt", "parseFloat", "Number", "floor", "round", "trunc"],
-      exactReceivers: ["Math", "Number"],
+      callees: ["parseInt", "parseFloat", "Number"],
+      exactReceivers: ["Number"],
       allowBareCall: true,
       excludeFullNames: ["JSON.parse"],
+    },
+  },
+  {
+    id: "js.sanitizer.math_numeric",
+    kind: "sanitizer",
+    languages: LANGS,
+    neutralizes: ["sql_injection", "command_injection", "path_traversal", "code_injection", "xss"],
+    sanitizerContext: "numeric",
+    match: {
+      nodeKind: "call",
+      callees: ["floor", "round", "trunc"],
+      exactReceivers: ["Math"],
     },
   },
   {
@@ -233,9 +245,22 @@ module.exports = [
     match: {
       nodeKind: "call",
       modules: ["dompurify", "escape-html", "he", "xss"],
-      callees: ["escapeHtml", "escape", "sanitize"],
+      callees: ["escapeHtml"],
       exactReceivers: ["DOMPurify", "he", "validator"],
       allowBareCall: true,
+    },
+  },
+  {
+    id: "js.sanitizer.html_lib",
+    kind: "sanitizer",
+    languages: LANGS,
+    neutralizes: ["xss"],
+    sanitizerContext: "html_escape",
+    match: {
+      nodeKind: "call",
+      modules: ["dompurify", "escape-html", "he", "xss", "sanitize-html"],
+      callees: ["escape", "sanitize", "encode", "xss"],
+      exactReceivers: ["DOMPurify", "he", "validator"],
     },
   },
 ];

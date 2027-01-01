@@ -16,6 +16,7 @@
 
 const {
   extractCDeclaratorInfo,
+  extractGoReceiverInfo,
   extractGoReceiverType,
 } = require("../parsers/baseParser");
 const {
@@ -733,19 +734,242 @@ function tsTypeToDescriptor(typeNode) {
   return null;
 }
 
+function extractNonJsVarEventsFromCst(rootNode, grammarId) {
+  const g = String(grammarId || "").toLowerCase();
+  const events = [];
+  if (!rootNode) return events;
+
+  function findChildByTypesLocal(n, types) {
+    for (let i = 0; i < n.namedChildCount; i++) {
+      if (types.includes(n.namedChild(i).type)) return n.namedChild(i);
+    }
+    return null;
+  }
+
+  function extractCppVarFromDeclarator(decl) {
+    let cur = decl;
+    let guard = 0;
+    while (cur && guard < 8) {
+      guard++;
+      if (cur.type === "identifier" || cur.type === "field_identifier") return cur.text;
+      if (cur.type === "function_declarator") return null;
+      cur = cur.childForFieldName("declarator") || cur.namedChild(0);
+    }
+    return null;
+  }
+
+  function extractCppTypeName(declNode) {
+    const tNode = declNode.childForFieldName("type") || findChildByTypesLocal(declNode, ["type_identifier", "qualified_identifier", "scoped_type_identifier"]);
+    if (!tNode) return null;
+    const raw = tNode.text.trim();
+    if (!raw || /^(int|long|short|char|float|double|bool|void|auto|unsigned|signed|size_t)$/i.test(raw)) return null;
+    const parts = raw.split("::").filter(Boolean);
+    return parts[parts.length - 1] || raw;
+  }
+
+  const CALL_LIKE = new Set([
+    "call_expression",
+    "call",
+    "invocation_expression",
+    "method_invocation",
+    "function_call_expression",
+    "member_call_expression",
+    "nullsafe_member_call_expression",
+    "scoped_call_expression",
+    "new_expression",
+    "object_creation_expression",
+  ]);
+
+  function walkNonJs(node, currentCaller = "(top-level)", currentClass = null) {
+    if (!node) return;
+    const type = node.type;
+    let nextCaller = currentCaller;
+    let nextClass = currentClass;
+
+    if (g === "rust" && type === "impl_item") {
+      const typeNode = node.childForFieldName("type") || findChildByTypesLocal(node, ["type_identifier", "generic_type", "scoped_type_identifier"]);
+      if (typeNode) {
+        let scopeName = typeNode.text;
+        if (typeNode.type === "generic_type") {
+          const inner = typeNode.childForFieldName("type") || typeNode.namedChild(0);
+          if (inner) scopeName = inner.text;
+        }
+        nextClass = scopeName;
+      }
+    } else if (
+      type === "class_declaration" ||
+      type === "class" ||
+      type === "class_definition" ||
+      type === "class_specifier" ||
+      type === "struct_specifier" ||
+      type === "struct_declaration" ||
+      type === "interface_declaration" ||
+      type === "protocol_declaration" ||
+      type === "object_declaration" ||
+      type === "trait_declaration"
+    ) {
+      const nameNode = node.childForFieldName("name") ||
+        findChildByTypesLocal(node, ["type_identifier", "identifier", "simple_identifier", "name"]);
+      if (nameNode && nameNode.type !== "class") {
+        nextClass = nameNode.text;
+      }
+    } else if ((g === "c" || g === "cpp") && type === "function_definition") {
+      const info = extractCDeclaratorInfo(node.childForFieldName("declarator"));
+      const effectiveClass = info.className || currentClass;
+      nextCaller = effectiveClass ? `${effectiveClass}.${info.name}` : info.name;
+      nextClass = effectiveClass || nextClass;
+    } else if (g === "go" && type === "method_declaration") {
+      const nameNode = node.childForFieldName("name") || findChildByTypesLocal(node, ["identifier", "field_identifier"]);
+      const mName = nameNode ? nameNode.text : "method";
+      const recvInfo = extractGoReceiverInfo(node);
+      nextClass = recvInfo.typeName || currentClass;
+      nextCaller = recvInfo.typeName ? `${recvInfo.typeName}.${mName}` : mName;
+      if (recvInfo.varName && recvInfo.typeName) {
+        events.push({
+          callerName: nextCaller,
+          varName: recvInfo.varName,
+          kind: "class",
+          className: recvInfo.typeName,
+          offset: node.startIndex,
+        });
+      }
+    } else if (g === "rust" && type === "function_item") {
+      const nameNode = node.childForFieldName("name") || findChildByTypesLocal(node, ["identifier"]);
+      const fnName = nameNode ? nameNode.text : "fn";
+      nextCaller = currentClass ? `${currentClass}.${fnName}` : fnName;
+    } else if (type === "function_declaration" || type === "function_definition") {
+      const nameNode = node.childForFieldName("name") || findChildByTypesLocal(node, ["identifier", "simple_identifier", "name"]);
+      const fnName = nameNode ? nameNode.text : "anonymous";
+      if (currentClass && (g === "python" || g === "kotlin" || g === "swift" || g === "php")) {
+        nextCaller = `${currentClass}.${fnName}`;
+      } else {
+        nextCaller = fnName;
+      }
+    } else if (type === "method_definition" || type === "method_declaration" || type === "constructor_declaration") {
+      const nameNode = node.childForFieldName("name") || findChildByTypesLocal(node, ["identifier", "simple_identifier", "name"]);
+      const mName = nameNode ? nameNode.text : "method";
+      nextCaller = currentClass ? `${currentClass}.${mName}` : mName;
+    }
+
+    // Track language-specific local declarations, struct literals, and non-constructor reassignments in source order
+    if (g === "go" && type === "short_var_declaration") {
+      const leftList = node.childForFieldName("left") || node.namedChild(0);
+      const rightList = node.childForFieldName("right") || node.namedChild(1);
+      if (leftList && rightList) {
+        const lVar = leftList.namedChild(0);
+        let rVal = rightList.namedChild(0);
+        if (rVal && rVal.type === "unary_expression") rVal = rVal.namedChild(0);
+        if (lVar && lVar.type === "identifier" && rVal) {
+          if (rVal.type === "composite_literal") {
+            const tNode = rVal.childForFieldName("type") || rVal.namedChild(0);
+            if (tNode) {
+              events.push({
+                callerName: nextCaller,
+                varName: lVar.text,
+                kind: "class",
+                className: tNode.text.split(/[.[\\]+/).pop(),
+                offset: node.startIndex,
+              });
+            }
+          } else if (!CALL_LIKE.has(rVal.type)) {
+            events.push({ callerName: nextCaller, varName: lVar.text, kind: "clear", offset: node.startIndex });
+          }
+        }
+      }
+    } else if (g === "rust" && type === "let_declaration") {
+      const patNode = node.childForFieldName("pattern") || findChildByTypesLocal(node, ["identifier"]);
+      const typeNode = node.childForFieldName("type");
+      const valNode = node.childForFieldName("value") || (node.namedChildCount > 0 ? node.namedChild(node.namedChildCount - 1) : null);
+      if (patNode && (patNode.type === "identifier" || patNode.type === "mutable_specifier")) {
+        const idNode = patNode.type === "identifier" ? patNode : findChildByTypesLocal(node, ["identifier"]);
+        const vName = idNode ? idNode.text : null;
+        if (vName) {
+          if (typeNode) {
+            const rawT = typeNode.text.trim().split(/[<:]+/)[0];
+            if (rawT && /^[A-Z]/.test(rawT)) {
+              events.push({ callerName: nextCaller, varName: vName, kind: "class", className: rawT, offset: node.startIndex });
+            }
+          } else if (valNode && valNode.type === "struct_expression") {
+            const tNode = valNode.childForFieldName("name") || valNode.namedChild(0);
+            if (tNode) {
+              events.push({ callerName: nextCaller, varName: vName, kind: "class", className: tNode.text.split("::").pop(), offset: node.startIndex });
+            }
+          } else if (valNode && !CALL_LIKE.has(valNode.type)) {
+            events.push({ callerName: nextCaller, varName: vName, kind: "clear", offset: node.startIndex });
+          }
+        }
+      }
+    } else if ((g === "cpp" || g === "c") && type === "declaration") {
+      const typeName = extractCppTypeName(node);
+      if (typeName) {
+        for (let i = 0; i < node.namedChildCount; i++) {
+          const ch = node.namedChild(i);
+          if (ch.type === "identifier") {
+            events.push({ callerName: nextCaller, varName: ch.text, kind: "class", className: typeName, offset: node.startIndex });
+          } else if (ch.type === "init_declarator") {
+            const valNode = ch.childForFieldName("value") || ch.namedChild(1);
+            if (!valNode || !CALL_LIKE.has(valNode.type)) {
+              const declNode = ch.childForFieldName("declarator") || ch.namedChild(0);
+              const vName = extractCppVarFromDeclarator(declNode);
+              if (vName) {
+                events.push({ callerName: nextCaller, varName: vName, kind: "class", className: typeName, offset: node.startIndex });
+              }
+            }
+          }
+        }
+      }
+    } else if (type === "assignment" || type === "assignment_expression") {
+      const leftNode = node.childForFieldName("left") || node.namedChild(0);
+      const rightNode = node.childForFieldName("right") || node.namedChild(1);
+      if (
+        leftNode &&
+        rightNode &&
+        (leftNode.type === "identifier" || leftNode.type === "variable_name" || leftNode.type === "simple_identifier") &&
+        !CALL_LIKE.has(rightNode.type)
+      ) {
+        const cleanVar = leftNode.text.replace(/^\$/, "");
+        if (g === "go" && rightNode.type === "composite_literal") {
+          const tNode = rightNode.childForFieldName("type") || rightNode.namedChild(0);
+          if (tNode) {
+            events.push({ callerName: nextCaller, varName: cleanVar, kind: "class", className: tNode.text.split(/[.[\\]+/).pop(), offset: node.startIndex });
+          }
+        } else {
+          events.push({ callerName: nextCaller, varName: cleanVar, kind: "clear", offset: node.startIndex });
+        }
+      }
+    } else if (type === "augmented_assignment_expression" || type === "augmented_assignment") {
+      const leftNode = node.childForFieldName("left") || node.namedChild(0);
+      if (leftNode && (leftNode.type === "identifier" || leftNode.type === "simple_identifier")) {
+        events.push({ callerName: nextCaller, varName: leftNode.text.replace(/^\$/, ""), kind: "clear", offset: node.startIndex });
+      }
+    }
+
+    for (let i = 0; i < node.namedChildCount; i++) {
+      walkNonJs(node.namedChild(i), nextCaller, nextClass);
+    }
+  }
+
+  walkNonJs(rootNode);
+  return events;
+}
+
 /**
  * Extracts conservative JS/TS local variable types, explicit parameter/return type annotations,
  * unambiguous return descriptors, and class field types for call-graph resolution.
  */
 function extractCallGraphHintsFromCst(rootNode, grammarId) {
-  if (!rootNode || !JS_TS_GRAMMARS.has(String(grammarId || "").toLowerCase())) {
-    return null;
+  if (!rootNode) return null;
+  if (!JS_TS_GRAMMARS.has(String(grammarId || "").toLowerCase())) {
+    const nonJsVarEvents = extractNonJsVarEventsFromCst(rootNode, grammarId);
+    return nonJsVarEvents.length > 0 ? { nonJsVarEvents } : null;
   }
 
   const scopeVarHints = {}; // callerKey -> { varName: descriptor | null }
   const callableReturnHints = {}; // callerKey -> descriptor | null
   const classFieldHints = {}; // className -> { fieldName: descriptor | null }
   const callableShadowedBuiltins = {}; // callerKey -> string[]
+  const blockScopedDecls = {}; // callerKey -> { varName: Array<{ start, end }> }
+  const topLevelDecls = {}; // callerKey -> string[]
   let moduleShadowedBuiltins = [];
   const scopeTracker = createJsScopeTracker();
   const returnShadowsByKey = new Map();
@@ -789,7 +1013,7 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
     }
   }
 
-  function recordParams(fnNode, callerKey) {
+  function recordParams(fnNode, callerKey, ownerClass = null) {
     const paramsNode =
       fnNode.childForFieldName("parameters") ||
       fnNode.childForFieldName("parameter");
@@ -802,7 +1026,16 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
         const typeAnn = p.childForFieldName("type");
         if (pat && pat.type === "identifier" && typeAnn) {
           const td = tsTypeToDescriptor(typeAnn);
-          if (td) recordVarHint(callerKey, pat.text, td);
+          if (td) {
+            recordVarHint(callerKey, pat.text, td);
+            if (
+              ownerClass &&
+              callerKey === `${ownerClass}.constructor` &&
+              /\b(?:private|public|protected|readonly)\b/.test(p.text)
+            ) {
+              recordFieldHint(ownerClass, pat.text, td);
+            }
+          }
         }
       }
     };
@@ -886,6 +1119,20 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
 
   const functionNodes = [];
 
+  function findEnclosingBlockSpan(declNode) {
+    let cur = declNode.parent;
+    while (cur) {
+      if (cur.type === "statement_block") {
+        const pType = cur.parent?.type || "";
+        const isFnBody = JS_NESTED_FN_NODE_TYPES.has(pType) || pType === "method_definition" || pType === "function_declaration";
+        return { isFnBody, start: cur.startIndex, end: cur.endIndex };
+      }
+      if (cur.type === "program") return { isFnBody: true, start: cur.startIndex, end: cur.endIndex };
+      cur = cur.parent;
+    }
+    return null;
+  }
+
   function walkHints(node, currentCaller = "(top-level)", currentClass = null) {
     if (!node) return;
     const pushedScopes = scopeTracker.pushNodeScope(node);
@@ -911,7 +1158,7 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
         }
       }
 
-      if (type === "class_declaration" || type === "class") {
+      if (type === "class_declaration" || type === "class" || type === "abstract_class_declaration") {
         const nameNode = node.childForFieldName("name") || node.namedChild(0);
         if (nameNode && nameNode.type !== "class") {
           nextClass = nameNode.text;
@@ -932,8 +1179,12 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
         return;
       } else if (type === "function_declaration" || type === "generator_function_declaration") {
         const nameNode = node.childForFieldName("name") || node.namedChild(0);
-        nextCaller = nameNode ? nameNode.text : "anonymous";
-        recordParams(node, nextCaller);
+        const isDefaultExportFn =
+          node.parent &&
+          node.parent.type === "export_statement" &&
+          node.parent.text.startsWith("export default");
+        nextCaller = nameNode ? nameNode.text : (isDefaultExportFn ? "default" : "anonymous");
+        recordParams(node, nextCaller, currentClass);
         const bodyNode = node.childForFieldName("body");
         if (bodyNode) fnBodyKeyToCallerKey.set(nodeSpanKey(bodyNode), nextCaller);
         const fnShadows = scopeTracker.getActiveShadowedBuiltins();
@@ -943,7 +1194,7 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
         const nameNode = node.childForFieldName("name") || node.namedChild(0);
         const mName = nameNode ? nameNode.text : "method";
         nextCaller = currentClass ? `${currentClass}.${mName}` : mName;
-        recordParams(node, nextCaller);
+        recordParams(node, nextCaller, currentClass);
         const bodyNode = node.childForFieldName("body");
         if (bodyNode) fnBodyKeyToCallerKey.set(nodeSpanKey(bodyNode), nextCaller);
         const fnShadows = scopeTracker.getActiveShadowedBuiltins();
@@ -961,20 +1212,64 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
             valNode.type === "generator_function")
         ) {
           nextCaller = nameNode ? nameNode.text : "arrow";
-          recordParams(valNode, nextCaller);
+          recordParams(valNode, nextCaller, currentClass);
           const bodyNode = valNode.childForFieldName("body");
           if (bodyNode) fnBodyKeyToCallerKey.set(nodeSpanKey(bodyNode), nextCaller);
           functionNodes.push({ fnNode: valNode, callerKey: nextCaller });
         } else if (nameNode && nameNode.type === "identifier") {
+          const isLexical = node.parent && node.parent.type === "lexical_declaration";
+          if (isLexical) {
+            const span = findEnclosingBlockSpan(node.parent);
+            if (span && !span.isFnBody) {
+              if (!blockScopedDecls[currentCaller]) blockScopedDecls[currentCaller] = {};
+              if (!blockScopedDecls[currentCaller][nameNode.text]) blockScopedDecls[currentCaller][nameNode.text] = [];
+              blockScopedDecls[currentCaller][nameNode.text].push({ start: span.start, end: span.end });
+            } else {
+              if (!topLevelDecls[currentCaller]) topLevelDecls[currentCaller] = [];
+              topLevelDecls[currentCaller].push(nameNode.text);
+            }
+          } else {
+            if (!topLevelDecls[currentCaller]) topLevelDecls[currentCaller] = [];
+            topLevelDecls[currentCaller].push(nameNode.text);
+          }
           const desc = (typeAnn && tsTypeToDescriptor(typeAnn)) || (valNode && buildJsReceiverDescriptor(valNode));
           if (desc) recordVarHint(currentCaller, nameNode.text, desc);
+        }
+      } else if (
+        type === "assignment_expression" &&
+        node.parent &&
+        node.parent.type === "expression_statement" &&
+        node.childForFieldName("left")?.type === "member_expression" &&
+        (node.childForFieldName("right")?.type === "arrow_function" ||
+          node.childForFieldName("right")?.type === "function_expression" ||
+          node.childForFieldName("right")?.type === "generator_function") &&
+        (node.childForFieldName("left")?.childForFieldName("object")?.text === "exports" ||
+          node.childForFieldName("left")?.childForFieldName("object")?.text === "module.exports")
+      ) {
+        const leftNode = node.childForFieldName("left") || node.namedChild(0);
+        const valNode = node.childForFieldName("right") || node.namedChild(1);
+        const propNode = leftNode.childForFieldName("property") || leftNode.namedChild(1);
+        if (propNode && propNode.text) {
+          nextCaller = propNode.text;
+          recordParams(valNode, nextCaller);
+          const bodyNode = valNode.childForFieldName("body");
+          if (bodyNode) fnBodyKeyToCallerKey.set(nodeSpanKey(bodyNode), nextCaller);
+          const fnShadows = scopeTracker.getActiveShadowedBuiltins();
+          if (fnShadows.length > 0) callableShadowedBuiltins[nextCaller] = fnShadows;
+          functionNodes.push({ fnNode: valNode, callerKey: nextCaller });
         }
       } else if (
         (type === "arrow_function" ||
           type === "function_expression" ||
           type === "generator_function") &&
         node.parent &&
-        node.parent.type === "variable_declarator"
+        (node.parent.type === "variable_declarator" ||
+          (node.parent.type === "assignment_expression" &&
+            node.parent.parent &&
+            node.parent.parent.type === "expression_statement" &&
+            node.parent.childForFieldName("left")?.type === "member_expression" &&
+            (node.parent.childForFieldName("left")?.childForFieldName("object")?.text === "exports" ||
+              node.parent.childForFieldName("left")?.childForFieldName("object")?.text === "module.exports")))
       ) {
         const fnShadows = scopeTracker.getActiveShadowedBuiltins();
         if (fnShadows.length > 0) callableShadowedBuiltins[currentCaller] = fnShadows;
@@ -982,7 +1277,16 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
         (type === "arrow_function" ||
           type === "function_expression" ||
           type === "generator_function") &&
-        (!node.parent || node.parent.type !== "variable_declarator")
+        (!node.parent ||
+          (node.parent.type !== "variable_declarator" &&
+            !(
+              node.parent.type === "assignment_expression" &&
+              node.parent.parent &&
+              node.parent.parent.type === "expression_statement" &&
+              node.parent.childForFieldName("left")?.type === "member_expression" &&
+              (node.parent.childForFieldName("left")?.childForFieldName("object")?.text === "exports" ||
+                node.parent.childForFieldName("left")?.childForFieldName("object")?.text === "module.exports")
+            )))
       ) {
         const nameNode = node.childForFieldName("name");
         if (nameNode) nextCaller = nameNode.text;
@@ -1009,7 +1313,17 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
             const obj = leftNode.childForFieldName("object") || leftNode.namedChild(0);
             const prop = leftNode.childForFieldName("property") || leftNode.namedChild(1);
             if (obj && obj.type === "this" && prop) {
-              recordFieldHint(currentClass, prop.text, buildJsReceiverDescriptor(rightNode));
+              let rhsDesc = buildJsReceiverDescriptor(rightNode);
+              if (
+                rhsDesc &&
+                rhsDesc.kind === "identifier" &&
+                scopeVarHints[currentCaller] &&
+                Object.prototype.hasOwnProperty.call(scopeVarHints[currentCaller], rhsDesc.name)
+              ) {
+                const resolvedParamOrLocal = scopeVarHints[currentCaller][rhsDesc.name];
+                rhsDesc = resolvedParamOrLocal || { kind: "unknown" };
+              }
+              recordFieldHint(currentClass, prop.text, rhsDesc);
             }
           }
         }
@@ -1036,6 +1350,8 @@ function extractCallGraphHintsFromCst(rootNode, grammarId) {
     scopeVarHints,
     callableReturnHints,
     classFieldHints,
+    blockScopedDecls,
+    topLevelDecls,
     moduleShadowedBuiltins,
     callableShadowedBuiltins,
   };
@@ -1265,6 +1581,7 @@ function extractCallSitesFromCst(rootNode, grammarId) {
     } else if (
       type === "class_declaration" ||
       type === "class" ||
+      type === "abstract_class_declaration" ||
       type === "class_definition" ||
       type === "class_specifier" ||
       type === "struct_specifier" ||
@@ -1283,19 +1600,25 @@ function extractCallSitesFromCst(rootNode, grammarId) {
       const info = extractCDeclaratorInfo(node.childForFieldName("declarator"));
       const effectiveClass = info.className || currentClass;
       nextCaller = effectiveClass ? `${effectiveClass}.${info.name}` : info.name;
+      nextClass = effectiveClass || nextClass;
     } else if (grammarId === "go" && type === "method_declaration") {
       const nameNode = node.childForFieldName("name") || findCallChildByTypes(node, ["identifier", "field_identifier"]);
       const mName = nameNode ? nameNode.text : "method";
-      const receiverType = extractGoReceiverType(node);
-      nextCaller = receiverType ? `${receiverType}.${mName}` : mName;
+      const recvInfo = extractGoReceiverInfo(node);
+      nextClass = recvInfo.typeName || currentClass;
+      nextCaller = recvInfo.typeName ? `${recvInfo.typeName}.${mName}` : mName;
     } else if (grammarId === "rust" && type === "function_item") {
       const nameNode = node.childForFieldName("name") || findCallChildByTypes(node, ["identifier"]);
       const fnName = nameNode ? nameNode.text : "fn";
       nextCaller = currentClass ? `${currentClass}.${fnName}` : fnName;
-    } else if (type === "function_declaration" || type === "function_definition") {
+    } else if (type === "function_declaration" || type === "function_definition" || type === "generator_function_declaration") {
       const nameNode = node.childForFieldName("name") ||
         findCallChildByTypes(node, ["identifier", "simple_identifier", "name"]);
-      const fnName = nameNode ? nameNode.text : "anonymous";
+      const isDefaultExportFn =
+        node.parent &&
+        node.parent.type === "export_statement" &&
+        node.parent.text.startsWith("export default");
+      const fnName = nameNode ? nameNode.text : (isDefaultExportFn ? "default" : "anonymous");
       if (currentClass && (grammarId === "python" || grammarId === "kotlin" || grammarId === "swift" || grammarId === "php")) {
         nextCaller = `${currentClass}.${fnName}`;
       } else {
@@ -1374,6 +1697,41 @@ function extractCallSitesFromCst(rootNode, grammarId) {
             if (nameNode && (nameNode.type === "identifier" || nameNode.type === "simple_identifier")) {
               assignedToVar = nameNode.text;
             }
+          } else if (p.type === "equals_value_clause" && p.parent && p.parent.type === "variable_declarator") {
+            const nameNode = p.parent.childForFieldName("name") || p.parent.namedChild(0);
+            if (nameNode && (nameNode.type === "identifier" || nameNode.type === "simple_identifier")) {
+              assignedToVar = nameNode.text;
+            }
+          } else if (p.type === "let_declaration") {
+            const patNode = p.childForFieldName("pattern") || findCallChildByTypes(p, ["identifier"]);
+            const idNode =
+              patNode && patNode.type === "identifier"
+                ? patNode
+                : findCallChildByTypes(p, ["identifier"]);
+            if (idNode) {
+              assignedToVar = idNode.text;
+            }
+          } else if (p.type === "init_declarator") {
+            let declCur = p.childForFieldName("declarator") || p.namedChild(0);
+            let guard = 0;
+            while (declCur && guard < 6) {
+              guard++;
+              if (declCur.type === "identifier" || declCur.type === "field_identifier") {
+                assignedToVar = declCur.text;
+                break;
+              }
+              declCur = declCur.childForFieldName("declarator") || declCur.namedChild(0);
+            }
+          } else if (
+            p.type === "expression_list" &&
+            p.parent &&
+            (p.parent.type === "short_var_declaration" || p.parent.type === "var_spec")
+          ) {
+            const leftList = p.parent.childForFieldName("left") || p.parent.childForFieldName("name") || p.parent.namedChild(0);
+            const lhsId = leftList && leftList.type === "expression_list" ? leftList.namedChild(0) : leftList;
+            if (lhsId && lhsId.type === "identifier") {
+              assignedToVar = lhsId.text;
+            }
           } else if (p.type === "assignment" || p.type === "assignment_expression") {
             const leftNode = p.childForFieldName("left") || p.namedChild(0);
             if (leftNode && (leftNode.type === "identifier" || leftNode.type === "variable_name" || leftNode.type === "simple_identifier")) {
@@ -1408,12 +1766,53 @@ function extractCallSitesFromCst(rootNode, grammarId) {
           if (varMatched.length > 0) localVarParamShadows = varMatched;
         }
 
+        let callArgCount = null;
+        let callArgTypes = null;
+        const argsNode =
+          node.childForFieldName("arguments") ||
+          findCallChildByTypes(node, ["argument_list", "arguments"]);
+        if (argsNode) {
+          callArgCount = argsNode.namedChildCount;
+          if (!isJsTsGrammar && callArgCount > 0) {
+            callArgTypes = [];
+            for (let ai = 0; ai < argsNode.namedChildCount; ai++) {
+              const rawArg = argsNode.namedChild(ai);
+              const arg = rawArg?.type === "argument" ? (rawArg.namedChild(0) || rawArg) : rawArg;
+              if (!arg) {
+                callArgTypes.push(null);
+                continue;
+              }
+              const at = arg.type;
+              if (at === "string_literal" || at === "string") {
+                callArgTypes.push("String");
+              } else if (at === "character_literal" || at === "char_literal") {
+                callArgTypes.push("char");
+              } else if (at === "true" || at === "false" || at === "boolean_literal") {
+                callArgTypes.push("boolean");
+              } else if (at === "decimal_integer_literal" || at === "integer_literal") {
+                callArgTypes.push(/[lL]$/.test(arg.text) ? "long" : "int");
+              } else if (at === "decimal_floating_point_literal" || at === "real_literal") {
+                callArgTypes.push(/[fF]$/.test(arg.text) ? "float" : "double");
+              } else if (at === "number_literal") {
+                callArgTypes.push(arg.text.includes(".") ? "double" : "int");
+              } else if (at === "object_creation_expression" || at === "new_expression") {
+                const tNode = arg.childForFieldName("type") || arg.childForFieldName("constructor") || arg.namedChild(0);
+                callArgTypes.push(tNode ? tNode.text.split(/[.<::]+/)[0] : null);
+              } else {
+                callArgTypes.push(null);
+              }
+            }
+          }
+        }
+
         calls.push({
           calleeName: calleeInfo.calleeName,
           receiver: calleeInfo.receiver,
           isMemberCall: calleeInfo.isMemberCall,
           isConstructorCall: !!calleeInfo.isConstructorCall,
           receiverExpr: calleeInfo.receiverExpr || null,
+          ...(callArgCount !== null ? { argCount: callArgCount } : {}),
+          ...(callArgTypes ? { argTypes: callArgTypes } : {}),
           ...(shadowedBuiltins ? { shadowedBuiltins } : {}),
           ...(localVarParamShadows ? { localVarParamShadows } : {}),
           assignedToVar,
@@ -1502,9 +1901,31 @@ function buildRepositoryCallGraph({
 
   const fileById = new Map();
   const fileByPath = new Map();
+  const fileLangById = new Map();
+  const fnSigByKey = new Map();
   for (const f of files) {
     fileById.set(f.fileId, f);
-    fileByPath.set(f.identity.relativePath, f);
+    const normRel = String(f.identity?.relativePath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (normRel) fileByPath.set(normRel, f);
+    fileLangById.set(
+      f.fileId,
+      normalizeLanguageKey(
+        f.classification?.language || f.envelope?.identity?.language || f.language || f.grammarId || ""
+      )
+    );
+    const fnRetByKey = new Map();
+    const rawFns = f.envelope?.code?.functions || f.envelope?.structure?.functions || [];
+    for (const fn of rawFns) {
+      const qName = fn.qualifiedName || (fn.className ? `${fn.className}.${fn.name}` : fn.name);
+      if (fn.overloadSignature) {
+        fnSigByKey.set(`${f.fileId}::${qName}@${fn.line}`, fn.overloadSignature);
+        fnSigByKey.set(`${f.fileId}::${fn.name}@${fn.line}`, fn.overloadSignature);
+      }
+      if (fn.returnType) {
+        fnRetByKey.set(`${f.fileId}::${qName}@${fn.line}`, fn.returnType);
+      }
+    }
+    f._fnRetByKey = fnRetByKey;
   }
 
   // Canonical symbol lookups
@@ -1631,21 +2052,347 @@ function buildRepositoryCallGraph({
     return null;
   }
 
-  /**
-   * Looks up a method `ClassName.methodName` unambiguously in a specific target file.
-   */
-  function findClassMethodInFile(targetFileId, className, methodName) {
-    if (!targetFileId || !className || !methodName) return null;
-    const qualMap = symbolsByFileAndQualName.get(targetFileId) || new Map();
-    const exact = (qualMap.get(`${className}.${methodName}`) || []).filter((s) => CALLABLE_KINDS.has(s.kind));
-    if (exact.length === 1) return exact[0];
+  function areLanguagesCompatible(langA, langB) {
+    if (!langA || !langB || langA === "unknown" || langB === "unknown") return true;
+    if (langA === langB) return true;
+    const jsTs = new Set(["javascript", "typescript"]);
+    if (jsTs.has(langA) && jsTs.has(langB)) return true;
+    const cCpp = new Set(["c", "cpp"]);
+    if (cCpp.has(langA) && cCpp.has(langB)) return true;
+    const jvm = new Set(["java", "kotlin"]);
+    if (jvm.has(langA) && jvm.has(langB)) return true;
+    return false;
+  }
 
-    const nameMap = symbolsByFileAndName.get(targetFileId) || new Map();
-    const byShort = (nameMap.get(methodName) || []).filter(
-      (s) => (s.kind === "method" || s.kind === "function") && s.className === className
+  function isOverloadTypeCompatible(actualType, paramType) {
+    if (!actualType || !paramType) return true;
+    const norm = (t) => {
+      const l = String(t).toLowerCase();
+      if (l === "string" || l === "char*" || l === "char") return l === "char" ? "char" : "string";
+      if (l === "int" || l === "integer" || l === "int32" || l === "short" || l === "byte") return "int";
+      if (l === "long" || l === "int64") return "long";
+      if (l === "float" || l === "single") return "float";
+      if (l === "double") return "double";
+      if (l === "bool" || l === "boolean") return "boolean";
+      return l;
+    };
+    const na = norm(actualType);
+    const np = norm(paramType);
+    if (na === np) return true;
+    if (na === "int" && (np === "long" || np === "double" || np === "float")) return true;
+    if (na === "float" && np === "double") return true;
+    return false;
+  }
+
+  function selectOverloadCandidate(candidates, callSite = null) {
+    if (!candidates || candidates.length === 0) return { sym: null, isAmbiguous: false };
+    if (candidates.length === 1) return { sym: candidates[0], isAmbiguous: false };
+    if (!callSite || typeof callSite.argCount !== "number") {
+      return { sym: null, isAmbiguous: true };
+    }
+
+    const withSigs = candidates.map((s) => ({
+      sym: s,
+      sig: fnSigByKey.get(`${s.fileId}::${s.qualifiedName || s.name}@${s.line}`) || null,
+    }));
+    const arityMatched = withSigs.filter(({ sig }) => {
+      if (!sig) return false;
+      const maxArgs = sig.isVariadic ? Infinity : sig.paramCount;
+      return callSite.argCount >= sig.minParamCount && callSite.argCount <= maxArgs;
+    });
+    if (arityMatched.length === 1) {
+      return { sym: arityMatched[0].sym, isAmbiguous: false };
+    }
+
+    const typePool = arityMatched.length > 0 ? arityMatched : withSigs;
+    if (Array.isArray(callSite.argTypes) && callSite.argTypes.some(Boolean)) {
+      const exactMatches = typePool.filter(({ sig }) => {
+        if (!sig || !Array.isArray(sig.paramTypes)) return false;
+        for (let i = 0; i < callSite.argTypes.length; i++) {
+          const actual = callSite.argTypes[i];
+          const formal = sig.paramTypes[Math.min(i, sig.paramTypes.length - 1)];
+          if (actual && (!formal || !isOverloadTypeCompatible(actual, formal))) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (exactMatches.length === 1) {
+        return { sym: exactMatches[0].sym, isAmbiguous: false };
+      }
+      if (exactMatches.length > 1) {
+        const strictTypeMatches = exactMatches.filter(({ sig }) =>
+          callSite.argTypes.every((actual, i) => !actual || (sig.paramTypes[i] && sig.paramTypes[i].toLowerCase() === actual.toLowerCase()))
+        );
+        if (strictTypeMatches.length === 1) {
+          return { sym: strictTypeMatches[0].sym, isAmbiguous: false };
+        }
+      }
+    }
+
+    return { sym: null, isAmbiguous: true };
+  }
+
+  /**
+   * Resolves a callable export inside a module file, following ESM/CJS re-exports safely.
+   */
+  function resolveFileExportCallable(targetFileId, lookupName, visited = new Set(), depth = 0) {
+    if (!targetFileId || !lookupName || depth > 8 || visited.has(targetFileId)) {
+      return { matches: [], isAmbiguous: false };
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(targetFileId);
+
+    const fileEntry = fileById.get(targetFileId);
+    if (!fileEntry) return { matches: [], isAmbiguous: false };
+    const targetExports = fileEntry.envelope?.code?.exports || fileEntry.envelope?.structure?.exports || [];
+
+    const explicitExp = targetExports.find((e) => !e.isWildcard && e.name === lookupName);
+    if (explicitExp) {
+      if (explicitExp.reexportFrom) {
+        const edge = (outgoingDepsByFile.get(targetFileId) || []).find(
+          (ed) => ed.resolved && !ed.isExternal && ed.targetFileId && ed.targetModule === explicitExp.reexportFrom
+        );
+        if (edge) {
+          return resolveFileExportCallable(edge.targetFileId, explicitExp.localName || lookupName, nextVisited, depth + 1);
+        }
+      }
+      const localName = explicitExp.localName || explicitExp.name;
+      const syms = (symbolsByFileAndName.get(targetFileId)?.get(localName) || []).filter(
+        (s) => CALLABLE_KINDS.has(s.kind) && s.kind !== "method"
+      );
+      if (syms.length > 0) {
+        return { matches: syms.map((sym) => ({ sym, fileId: targetFileId })), isAmbiguous: syms.length > 1 };
+      }
+    }
+
+    const directSyms = (symbolsByFileAndName.get(targetFileId)?.get(lookupName) || []).filter(
+      (s) => CALLABLE_KINDS.has(s.kind) && s.kind !== "method"
     );
-    if (byShort.length === 1) return byShort[0];
+    if (directSyms.length > 0) {
+      return { matches: directSyms.map((sym) => ({ sym, fileId: targetFileId })), isAmbiguous: directSyms.length > 1 };
+    }
+
+    const wildcardExports = targetExports.filter((e) => e.isWildcard && e.reexportFrom);
+    if (wildcardExports.length > 0) {
+      const agg = [];
+      for (const wExp of wildcardExports) {
+        const edge = (outgoingDepsByFile.get(targetFileId) || []).find(
+          (ed) => ed.resolved && !ed.isExternal && ed.targetFileId && ed.targetModule === wExp.reexportFrom
+        );
+        if (edge) {
+          const sub = resolveFileExportCallable(edge.targetFileId, lookupName, nextVisited, depth + 1);
+          if (sub.isAmbiguous) return sub;
+          for (const m of sub.matches) agg.push(m);
+        }
+      }
+      if (agg.length > 0) {
+        return { matches: agg, isAmbiguous: agg.length > 1 };
+      }
+    }
+
+    return { matches: [], isAmbiguous: false };
+  }
+
+  // Map header fileId -> C/C++ implementation files that `#include` it (for out-of-line `Class::method()` definitions)
+  const headerImportersByFile = new Map();
+  if (resolvedGraph && Array.isArray(resolvedGraph.edges)) {
+    for (const edge of resolvedGraph.edges) {
+      if (edge.resolved && !edge.isExternal && edge.importType === "c_include" && edge.targetFileId && edge.sourceFileId) {
+        if (!headerImportersByFile.has(edge.targetFileId)) headerImportersByFile.set(edge.targetFileId, []);
+        const list = headerImportersByFile.get(edge.targetFileId);
+        if (!list.includes(edge.sourceFileId)) list.push(edge.sourceFileId);
+      }
+    }
+  }
+
+  function dedupClassLikeSymbols(syms) {
+    const byLine = new Map();
+    for (const s of syms || []) {
+      const k = `${s.name}@${s.line}`;
+      const prev = byLine.get(k);
+      if (!prev || (prev.kind === "class" && s.kind !== "class")) {
+        byLine.set(k, s);
+      }
+    }
+    return Array.from(byLine.values());
+  }
+
+  /**
+   * Resolves a class/struct symbol starting from `targetFileId`, checking same file, imports, and C/C++ headers.
+   */
+  function findClassSymbol(targetFileId, className) {
+    if (!targetFileId || !className) return null;
+    const rawNames = [className];
+    if (className.includes("::")) {
+      const shortCls = className.split("::").filter(Boolean).pop();
+      if (shortCls) rawNames.push(shortCls);
+    }
+
+    for (const cname of rawNames) {
+      const localTypes = dedupClassLikeSymbols(
+        (symbolsByFileAndName.get(targetFileId)?.get(cname) || []).filter(
+          (s) => s.kind === "class" || s.kind === "struct" || s.kind === "interface"
+        )
+      );
+      if (localTypes.length === 1) {
+        return {
+          sym: localTypes[0],
+          className: localTypes[0].name,
+          targetFileId,
+          targetRelativePath: fileById.get(targetFileId)?.identity.relativePath || null,
+        };
+      }
+    }
+
+    const ib = importBindingsByFile.get(targetFileId);
+    if (ib) {
+      for (const cname of rawNames) {
+        if (ib.namedBindings.has(cname)) {
+          const b = ib.namedBindings.get(cname);
+          const targetClass = b.originalName || cname;
+          const targetSyms = dedupClassLikeSymbols(
+            (symbolsByFileAndName.get(b.targetFileId)?.get(targetClass) || []).filter(
+              (s) => s.kind === "class" || s.kind === "struct" || s.kind === "interface"
+            )
+          );
+          if (targetSyms.length === 1) {
+            return {
+              sym: targetSyms[0],
+              className: targetSyms[0].name,
+              targetFileId: b.targetFileId,
+              targetRelativePath: b.targetRelativePath,
+            };
+          }
+        }
+      }
+      for (const pId of ib.packageWildcardFileIds) {
+        for (const cname of rawNames) {
+          const tSyms = dedupClassLikeSymbols(
+            (symbolsByFileAndName.get(pId)?.get(cname) || []).filter(
+              (s) => s.kind === "class" || s.kind === "struct" || s.kind === "interface"
+            )
+          );
+          if (tSyms.length === 1) {
+            return {
+              sym: tSyms[0],
+              className: tSyms[0].name,
+              targetFileId: pId,
+              targetRelativePath: fileById.get(pId)?.identity.relativePath || null,
+            };
+          }
+        }
+      }
+    }
+
+    const edgesForFile = outgoingDepsByFile.get(targetFileId) || [];
+    for (const depEdge of edgesForFile) {
+      if (depEdge.resolved && !depEdge.isExternal && depEdge.targetFileId && depEdge.importType === "c_include") {
+        for (const cname of rawNames) {
+          const hdrSyms = dedupClassLikeSymbols(
+            (symbolsByFileAndName.get(depEdge.targetFileId)?.get(cname) || []).filter(
+              (s) => s.kind === "class" || s.kind === "struct"
+            )
+          );
+          if (hdrSyms.length === 1) {
+            return {
+              sym: hdrSyms[0],
+              className: hdrSyms[0].name,
+              targetFileId: depEdge.targetFileId,
+              targetRelativePath: depEdge.targetRelativePath,
+            };
+          }
+        }
+      }
+    }
+
     return null;
+  }
+
+  /**
+   * Looks up a method `ClassName.methodName` unambiguously in a specific target file,
+   * optionally normalizing C++ `ns::ClassName` qualifiers and checking included headers/importers.
+   */
+  function resolveClassMethodInFile(targetFileId, className, methodName, callSite = null) {
+    if (!targetFileId || !className || !methodName) return { sym: null, isAmbiguous: false };
+    const classNamesToTry = [className];
+    if (className.includes("::")) {
+      const shortCls = className.split("::").filter(Boolean).pop();
+      if (shortCls) classNamesToTry.push(shortCls);
+    }
+
+    const candidateFileIds = [targetFileId];
+    for (const depEdge of outgoingDepsByFile.get(targetFileId) || []) {
+      if (depEdge.resolved && !depEdge.isExternal && depEdge.importType === "c_include" && depEdge.targetFileId) {
+        if (!candidateFileIds.includes(depEdge.targetFileId)) candidateFileIds.push(depEdge.targetFileId);
+      }
+    }
+    for (const impFileId of headerImportersByFile.get(targetFileId) || []) {
+      if (!candidateFileIds.includes(impFileId)) candidateFileIds.push(impFileId);
+    }
+
+    for (const fId of candidateFileIds) {
+      const qualMap = symbolsByFileAndQualName.get(fId) || new Map();
+      const nameMap = symbolsByFileAndName.get(fId) || new Map();
+      for (const clsKey of classNamesToTry) {
+        const exact = (qualMap.get(`${clsKey}.${methodName}`) || []).filter((s) => CALLABLE_KINDS.has(s.kind));
+        if (exact.length === 1) return { sym: exact[0], isAmbiguous: false };
+        if (exact.length > 1) return selectOverloadCandidate(exact, callSite);
+
+        const byShort = (nameMap.get(methodName) || []).filter((s) => {
+          if (s.kind !== "method" && s.kind !== "function") return false;
+          if (!s.className) return false;
+          if (s.className === clsKey) return true;
+          return s.className.includes("::") && s.className.split("::").pop() === clsKey;
+        });
+        if (byShort.length === 1) return { sym: byShort[0], isAmbiguous: false };
+        if (byShort.length > 1) return selectOverloadCandidate(byShort, callSite);
+      }
+    }
+    return { sym: null, isAmbiguous: false };
+  }
+
+  /**
+   * Resolves a method along the classical OO `extends` inheritance chain (cycle-safe, depth <= 10).
+   */
+  function findMethodAlongHierarchy(targetFileId, className, methodName, callSite = null, { startAtParent = false } = {}) {
+    if (!targetFileId || !className || !methodName) return { sym: null, targetFileId: null, isAmbiguous: false };
+    const visited = new Set();
+    let curFileId = targetFileId;
+    let curClass = className;
+    let depth = 0;
+
+    while (curFileId && curClass && depth <= 10) {
+      const visitKey = `${curFileId}::${curClass}`;
+      if (visited.has(visitKey)) break;
+      visited.add(visitKey);
+
+      if (!(depth === 0 && startAtParent)) {
+        const res = resolveClassMethodInFile(curFileId, curClass, methodName, callSite);
+        if (res.sym || res.isAmbiguous) {
+          return {
+            sym: res.sym,
+            targetFileId: res.sym ? (res.sym.fileId || curFileId) : null,
+            isAmbiguous: res.isAmbiguous,
+          };
+        }
+      }
+
+      const clsEntry = findClassSymbol(curFileId, curClass);
+      const parentName = clsEntry && clsEntry.sym ? clsEntry.sym.extends : null;
+      if (!parentName) break;
+      const parentCls = findClassSymbol(clsEntry.targetFileId, parentName);
+      if (!parentCls) break;
+      curFileId = parentCls.targetFileId;
+      curClass = parentCls.className;
+      depth++;
+    }
+
+    return { sym: null, targetFileId: null, isAmbiguous: false };
+  }
+
+  function findClassMethodInFile(targetFileId, className, methodName, callSite = null) {
+    return findMethodAlongHierarchy(targetFileId, className, methodName, callSite).sym;
   }
 
   const importBindingsByFile = new Map();
@@ -1766,10 +2513,9 @@ function buildRepositoryCallGraph({
     const ns = ib.namespaceBindings.get(nsName);
     const matches = [];
     for (const tId of ns.targetFileIds) {
-      const tSyms = (symbolsByFileAndName.get(tId)?.get(memberName) || []).filter(
-        (s) => CALLABLE_KINDS.has(s.kind) && s.kind !== "method"
-      );
-      for (const m of tSyms) matches.push({ sym: m, fileId: tId });
+      const res = resolveFileExportCallable(tId, memberName);
+      if (res.isAmbiguous) return null;
+      for (const m of res.matches) matches.push(m);
     }
     return matches.length === 1 ? matches[0] : null;
   }
@@ -1815,6 +2561,19 @@ function buildRepositoryCallGraph({
 
     if (exprDesc.kind === "identifier") {
       const name = exprDesc.name;
+      if (depth === 0 && typeof ctx.callSiteOffset === "number") {
+        const fileHints = hintsByFile.get(targetFileId);
+        const blockRanges = fileHints?.blockScopedDecls?.[scopeKey]?.[name];
+        const topDecls = fileHints?.topLevelDecls?.[scopeKey] || [];
+        if (
+          Array.isArray(blockRanges) &&
+          blockRanges.length > 0 &&
+          !topDecls.includes(name) &&
+          !blockRanges.some((r) => ctx.callSiteOffset >= r.start && ctx.callSiteOffset <= r.end)
+        ) {
+          return null;
+        }
+      }
       const varHints = hintsByFile.get(targetFileId)?.scopeVarHints?.[scopeKey];
       if (varHints && Object.prototype.hasOwnProperty.call(varHints, name) && varHints[name] === null) {
         return null;
@@ -1864,20 +2623,53 @@ function buildRepositoryCallGraph({
         visited,
         localBindings,
         shadowedBuiltins,
+        callSiteOffset: ctx.callSiteOffset,
       });
       if (!objType || objType.kind !== "class") return null;
-      const fieldDesc =
-        hintsByFile.get(objType.targetFileId)?.classFieldHints?.[objType.className]?.[exprDesc.property];
+
+      let fieldOwnerFileId = objType.targetFileId;
+      let fieldOwnerClass = objType.className;
+      let fieldDesc =
+        hintsByFile.get(fieldOwnerFileId)?.classFieldHints?.[fieldOwnerClass]?.[exprDesc.property];
+      if (fieldDesc === undefined) {
+        const hierVisited = new Set();
+        let curFileId = fieldOwnerFileId;
+        let curClass = fieldOwnerClass;
+        let hDepth = 0;
+        while (curFileId && curClass && hDepth <= 10 && !hierVisited.has(`${curFileId}::${curClass}`)) {
+          hierVisited.add(`${curFileId}::${curClass}`);
+          const d = hintsByFile.get(curFileId)?.classFieldHints?.[curClass]?.[exprDesc.property];
+          if (d !== undefined) {
+            fieldDesc = d;
+            fieldOwnerFileId = curFileId;
+            fieldOwnerClass = curClass;
+            break;
+          }
+          const clsInfo = findClassSymbol(curFileId, curClass);
+          const pName = clsInfo?.sym?.extends;
+          if (!pName) break;
+          const pCls = findClassSymbol(clsInfo.targetFileId, pName);
+          if (!pCls) break;
+          curFileId = pCls.targetFileId;
+          curClass = pCls.className;
+          hDepth++;
+        }
+      }
       if (!fieldDesc) return null;
-      const fieldKey = `field:${objType.targetFileId}:${objType.className}:${exprDesc.property}`;
+      const fieldKey = `field:${fieldOwnerFileId}:${fieldOwnerClass}:${exprDesc.property}`;
       if (visited.has(fieldKey)) return null;
       const nextVisited = new Set(visited);
       nextVisited.add(fieldKey);
-      return resolveExprType(objType.targetFileId, objType.className, objType.className, fieldDesc, {
+      const evalScope =
+        fieldDesc.kind === "identifier" &&
+        hintsByFile.get(fieldOwnerFileId)?.scopeVarHints?.[`${fieldOwnerClass}.constructor`]
+          ? `${fieldOwnerClass}.constructor`
+          : fieldOwnerClass;
+      return resolveExprType(fieldOwnerFileId, evalScope, fieldOwnerClass, fieldDesc, {
         depth: depth + 1,
         visited: nextVisited,
         localBindings: null,
-        shadowedBuiltins: new Set(hintsByFile.get(objType.targetFileId)?.moduleShadowedBuiltins || []),
+        shadowedBuiltins: new Set(hintsByFile.get(fieldOwnerFileId)?.moduleShadowedBuiltins || []),
       });
     }
 
@@ -1958,6 +2750,33 @@ function buildRepositoryCallGraph({
                     visited: nextVisited,
                     localBindings: null,
                     shadowedBuiltins: getCallableShadowSet(staticClass.targetFileId, symScopeKey),
+                  }
+                );
+              }
+            }
+          }
+        }
+        if (rName === "exports" || rName === "module.exports") {
+          const selfExp = resolveFileExportCallable(targetFileId, exprDesc.calleeName);
+          if (!selfExp.isAmbiguous && selfExp.matches.length === 1) {
+            const sym = selfExp.matches[0].sym;
+            const symScopeKey = sym.qualifiedName || sym.name;
+            const retDesc = hintsByFile.get(selfExp.matches[0].fileId)?.callableReturnHints?.[symScopeKey];
+            if (retDesc) {
+              const callKey = `ret:${sym.id}`;
+              if (!visited.has(callKey)) {
+                const nextVisited = new Set(visited);
+                nextVisited.add(callKey);
+                return resolveExprType(
+                  selfExp.matches[0].fileId,
+                  symScopeKey,
+                  sym.className || null,
+                  retDesc,
+                  {
+                    depth: depth + 1,
+                    visited: nextVisited,
+                    localBindings: null,
+                    shadowedBuiltins: getCallableShadowSet(selfExp.matches[0].fileId, symScopeKey),
                   }
                 );
               }
@@ -2053,80 +2872,110 @@ function buildRepositoryCallGraph({
         ""
     );
 
-    // Per-function unambiguous local variable -> { className, targetFileId, targetRelativePath } from constructor calls
-    const localClassBindingsByScope = new Map();
-    const conflictingLocalVars = new Set();
-
-    for (const cs of rawCalls) {
-      if (!cs.assignedToVar || !cs.calleeName) continue;
-      const scopeKey = cs.callerName || "(top-level)";
-      const varKey = `${scopeKey}::${cs.assignedToVar}`;
-      if (conflictingLocalVars.has(varKey)) continue;
-
-      let resolvedClassInfo = null;
-      // Same-file class/struct
-      const localTypes = (symbolsByFileAndName.get(fileId)?.get(cs.calleeName) || []).filter(
-        (s) => s.kind === "class" || s.kind === "struct"
-      );
-      if (localTypes.length === 1) {
-        resolvedClassInfo = {
-          className: localTypes[0].name,
-          targetFileId: fileId,
-          targetRelativePath: relativePath,
-        };
-      } else if (importBindings.namedBindings.has(cs.calleeName)) {
-        const b = importBindings.namedBindings.get(cs.calleeName);
-        resolvedClassInfo = {
-          className: b.originalName || cs.calleeName,
-          targetFileId: b.targetFileId,
-          targetRelativePath: b.targetRelativePath,
-        };
-      } else if (cs.isMemberCall && cs.receiver && importBindings.namespaceBindings.has(cs.receiver)) {
-        const ns = importBindings.namespaceBindings.get(cs.receiver);
-        for (const tId of ns.targetFileIds) {
-          const tSyms = (symbolsByFileAndName.get(tId)?.get(cs.calleeName) || []).filter(
-            (s) => s.kind === "class" || s.kind === "struct"
-          );
-          if (tSyms.length === 1) {
-            resolvedClassInfo = {
-              className: tSyms[0].name,
-              targetFileId: tId,
-              targetRelativePath: fileById.get(tId)?.identity.relativePath || ns.targetRelativePath,
-            };
-            break;
-          }
-        }
-      } else if (!cs.isMemberCall && importBindings.packageWildcardFileIds.length > 0) {
-        const pkgClassMatches = [];
-        for (const pId of importBindings.packageWildcardFileIds) {
-          const tSyms = (symbolsByFileAndName.get(pId)?.get(cs.calleeName) || []).filter(
-            (s) => s.kind === "class" || s.kind === "struct"
-          );
-          for (const s of tSyms) pkgClassMatches.push({ sym: s, fileId: pId });
-        }
-        if (pkgClassMatches.length === 1) {
-          resolvedClassInfo = {
-            className: pkgClassMatches[0].sym.name,
-            targetFileId: pkgClassMatches[0].fileId,
-            targetRelativePath: fileById.get(pkgClassMatches[0].fileId)?.identity.relativePath || null,
+    function resolveAssignedCallClass(cs) {
+      if (!cs || !cs.calleeName) return null;
+      if (!cs.isMemberCall || cs.isConstructorCall) {
+        const localTypes = !cs.isMemberCall
+          ? (symbolsByFileAndName.get(fileId)?.get(cs.calleeName) || []).filter(
+              (s) => s.kind === "class" || s.kind === "struct"
+            )
+          : [];
+        if (localTypes.length === 1) {
+          return {
+            className: localTypes[0].name,
+            targetFileId: fileId,
+            targetRelativePath: relativePath,
           };
         }
-      }
-
-      if (resolvedClassInfo) {
-        if (!localClassBindingsByScope.has(scopeKey)) localClassBindingsByScope.set(scopeKey, new Map());
-        const scopeVars = localClassBindingsByScope.get(scopeKey);
-        if (scopeVars.has(cs.assignedToVar) && scopeVars.get(cs.assignedToVar).className !== resolvedClassInfo.className) {
-          scopeVars.delete(cs.assignedToVar);
-          conflictingLocalVars.add(varKey);
-        } else {
-          scopeVars.set(cs.assignedToVar, resolvedClassInfo);
+        if (!cs.isMemberCall && importBindings.namedBindings.has(cs.calleeName)) {
+          const b = importBindings.namedBindings.get(cs.calleeName);
+          return {
+            className: b.originalName || cs.calleeName,
+            targetFileId: b.targetFileId,
+            targetRelativePath: b.targetRelativePath,
+          };
+        }
+        if (cs.isMemberCall && cs.receiver && importBindings.namespaceBindings.has(cs.receiver)) {
+          const ns = importBindings.namespaceBindings.get(cs.receiver);
+          for (const tId of ns.targetFileIds) {
+            const expRes = resolveFileExportCallable(tId, cs.calleeName);
+            const clsHits = expRes.matches.filter(
+              (m) => m.sym.kind === "class" || m.sym.kind === "struct"
+            );
+            if (clsHits.length === 1) {
+              return {
+                className: clsHits[0].sym.name,
+                targetFileId: clsHits[0].fileId,
+                targetRelativePath: fileById.get(clsHits[0].fileId)?.identity.relativePath || ns.targetRelativePath,
+              };
+            }
+          }
+        }
+        if (!cs.isMemberCall && importBindings.packageWildcardFileIds.length > 0) {
+          const pkgClassMatches = [];
+          for (const pId of importBindings.packageWildcardFileIds) {
+            const tSyms = (symbolsByFileAndName.get(pId)?.get(cs.calleeName) || []).filter(
+              (s) => s.kind === "class" || s.kind === "struct"
+            );
+            for (const s of tSyms) pkgClassMatches.push({ sym: s, fileId: pId });
+          }
+          if (pkgClassMatches.length === 1) {
+            return {
+              className: pkgClassMatches[0].sym.name,
+              targetFileId: pkgClassMatches[0].fileId,
+              targetRelativePath: fileById.get(pkgClassMatches[0].fileId)?.identity.relativePath || null,
+            };
+          }
+        }
+      } else if (cs.isMemberCall && cs.receiver) {
+        // Explicit static factory with proven return type (e.g. Rust `User::create() -> Self`)
+        const recvCls = findClassSymbol(fileId, cs.receiver);
+        if (recvCls) {
+          const mRes = resolveClassMethodInFile(recvCls.targetFileId, recvCls.className, cs.calleeName, cs);
+          if (mRes.sym) {
+            const targetF = fileById.get(recvCls.targetFileId);
+            const retType = targetF?._fnRetByKey?.get(`${recvCls.targetFileId}::${mRes.sym.qualifiedName}@${mRes.sym.line}`);
+            if (retType) {
+              const retCls = findClassSymbol(recvCls.targetFileId, retType);
+              if (retCls) {
+                return {
+                  className: retCls.className,
+                  targetFileId: retCls.targetFileId,
+                  targetRelativePath: retCls.targetRelativePath,
+                };
+              }
+            }
+          }
         }
       }
+      return null;
     }
 
-    // Invalidate local constructor bindings when JS/TS scopeVarHints recorded a conflicting/non-class reassignment
+    // Per-function unambiguous local variable -> { className, targetFileId, targetRelativePath }
+    const localClassBindingsByScope = new Map();
+    const conflictingLocalVars = new Set();
+    const nonJsBindingsAtCall = new WeakMap(); // callSite -> Map<varName, classInfo>
+
     if (isJsTs) {
+      for (const cs of rawCalls) {
+        if (!cs.assignedToVar || !cs.calleeName) continue;
+        const scopeKey = cs.callerName || "(top-level)";
+        const varKey = `${scopeKey}::${cs.assignedToVar}`;
+        if (conflictingLocalVars.has(varKey)) continue;
+
+        const resolvedClassInfo = resolveAssignedCallClass(cs);
+        if (resolvedClassInfo) {
+          if (!localClassBindingsByScope.has(scopeKey)) localClassBindingsByScope.set(scopeKey, new Map());
+          const scopeVars = localClassBindingsByScope.get(scopeKey);
+          if (scopeVars.has(cs.assignedToVar) && scopeVars.get(cs.assignedToVar).className !== resolvedClassInfo.className) {
+            scopeVars.delete(cs.assignedToVar);
+            conflictingLocalVars.add(varKey);
+          } else {
+            scopeVars.set(cs.assignedToVar, resolvedClassInfo);
+          }
+        }
+      }
+
       const fileScopeHints = hintsByFile.get(fileId)?.scopeVarHints;
       if (fileScopeHints) {
         for (const [sk, scopeVars] of localClassBindingsByScope.entries()) {
@@ -2140,6 +2989,67 @@ function buildRepositoryCallGraph({
           }
         }
       }
+    } else {
+      // Source-order sequential flow tracking for non-JS/TS receivers & reassignment invalidation
+      const timelineByScope = new Map();
+      const pushEvt = (sk, evt) => {
+        if (!timelineByScope.has(sk)) timelineByScope.set(sk, []);
+        timelineByScope.get(sk).push(evt);
+      };
+      for (const evt of hintsByFile.get(fileId)?.nonJsVarEvents || []) {
+        pushEvt(evt.callerName || "(top-level)", { ...evt, isCallSite: false });
+      }
+      for (const cs of rawCalls) {
+        const sk = cs.callerName || "(top-level)";
+        pushEvt(sk, {
+          isCallSite: true,
+          cs,
+          offset: cs.location?.byteOffsetStart ?? 0,
+        });
+      }
+      for (const [, evts] of timelineByScope.entries()) {
+        evts.sort((a, b) => a.offset - b.offset || (a.isCallSite === b.isCallSite ? 0 : a.isCallSite ? -1 : 1));
+        const active = new Map();
+        for (const item of evts) {
+          if (!item.isCallSite) {
+            if (item.kind === "clear") {
+              active.delete(item.varName);
+            } else if (item.kind === "class" && item.className) {
+              const cls = findClassSymbol(fileId, item.className);
+              if (cls) {
+                active.set(item.varName, {
+                  className: cls.className,
+                  targetFileId: cls.targetFileId,
+                  targetRelativePath: cls.targetRelativePath,
+                });
+              } else {
+                active.delete(item.varName);
+              }
+            }
+          } else {
+            const snap = new Map(active);
+            nonJsBindingsAtCall.set(item.cs, snap);
+            if (item.cs.assignedToVar) {
+              const assignedCls = resolveAssignedCallClass(item.cs);
+              if (assignedCls) {
+                active.set(item.cs.assignedToVar, assignedCls);
+              } else {
+                active.delete(item.cs.assignedToVar);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    function isJsBlockVarVisible(scopeKey, varName, callOffset) {
+      if (!isJsTs || typeof callOffset !== "number") return true;
+      const fileHints = hintsByFile.get(fileId);
+      const blockRanges = fileHints?.blockScopedDecls?.[scopeKey]?.[varName];
+      if (!Array.isArray(blockRanges) || blockRanges.length === 0) return true;
+      const topDecls = fileHints?.topLevelDecls?.[scopeKey] || [];
+      if (topDecls.includes(varName)) return true;
+      return blockRanges.some((r) => callOffset >= r.start && callOffset <= r.end);
     }
 
     for (const callSite of rawCalls) {
@@ -2179,70 +3089,147 @@ function buildRepositoryCallGraph({
 
       // --- STRATEGY A: Same-file & Same-class resolution ---
       if (!isMemberCall) {
-        const preferred = isConstructorCall
-          ? sameFileCallables.filter((s) => s.kind === "class" || s.kind === "struct" || s.kind === "function")
-          : sameFileCallables.filter((s) => s.kind !== "method");
+        if ((calleeName === "super" || calleeName === "base") && enclosingClass) {
+          const curCls = findClassSymbol(fileId, enclosingClass);
+          const parentName = curCls?.sym?.extends;
+          if (parentName) {
+            const parentCls = findClassSymbol(curCls.targetFileId, parentName);
+            if (parentCls) {
+              const parentCtor = resolveClassMethodInFile(parentCls.targetFileId, parentCls.className, parentCls.className, callSite);
+              const targetSym = parentCtor.sym || parentCls.sym;
+              if (targetSym) {
+                resolutionStatus = "resolved";
+                calleeSymbolId = targetSym.id;
+                targetFileId = parentCls.targetFileId;
+                targetRelativePath = parentCls.targetRelativePath;
+                resolutionMethod = "super_constructor_call";
+              }
+            }
+          }
+        }
 
-        const candidates = preferred.length > 0 ? preferred : sameFileCallables;
-        const bypassUnscopedNestedBuiltinShadow =
-          isJsTs &&
-          JS_SHADOWABLE_BUILTINS.has(calleeName) &&
-          !isJsBuiltinShadowed(fileId, calleeName, callSiteShadows);
-        const shadowedByLocalVarOrParam =
-          isJsTs && Boolean(callSiteVarParamShadows && callSiteVarParamShadows.has(calleeName));
-        if (
-          candidates.length === 1 &&
-          !bypassUnscopedNestedBuiltinShadow &&
-          !shadowedByLocalVarOrParam
-        ) {
-          resolutionStatus = "resolved";
-          calleeSymbolId = candidates[0].id;
-          targetFileId = fileId;
-          targetRelativePath = relativePath;
-          resolutionMethod = isConstructorCall ? "same_file_constructor" : "same_file_declaration";
+        if (resolutionStatus === "unresolved") {
+          const preferred = isConstructorCall
+            ? sameFileCallables.filter((s) => s.kind === "class" || s.kind === "struct" || s.kind === "function")
+            : sameFileCallables.filter((s) => s.kind !== "method");
+
+          const candidates =
+            preferred.length > 0
+              ? preferred
+              : (!isConstructorCall && enclosingClass && !isJsTs
+                  ? sameFileCallables.filter((s) => s.kind === "method" && s.className === enclosingClass)
+                  : []);
+          const bypassUnscopedNestedBuiltinShadow =
+            isJsTs &&
+            JS_SHADOWABLE_BUILTINS.has(calleeName) &&
+            !isJsBuiltinShadowed(fileId, calleeName, callSiteShadows);
+          const shadowedByLocalVarOrParam =
+            isJsTs && Boolean(callSiteVarParamShadows && callSiteVarParamShadows.has(calleeName));
+          if (!bypassUnscopedNestedBuiltinShadow && !shadowedByLocalVarOrParam) {
+            if (candidates.length === 1) {
+              resolutionStatus = "resolved";
+              calleeSymbolId = candidates[0].id;
+              targetFileId = fileId;
+              targetRelativePath = relativePath;
+              resolutionMethod = isConstructorCall ? "same_file_constructor" : "same_file_declaration";
+            } else if (candidates.length > 1) {
+              const ov = selectOverloadCandidate(candidates, callSite);
+              if (ov.sym) {
+                resolutionStatus = "resolved";
+                calleeSymbolId = ov.sym.id;
+                targetFileId = fileId;
+                targetRelativePath = relativePath;
+                resolutionMethod = isConstructorCall ? "same_file_constructor" : "same_file_overload";
+              } else if (ov.isAmbiguous) {
+                resolutionStatus = "ambiguous";
+                resolutionMethod = "ambiguous_overload";
+              }
+            }
+          }
         }
       } else if ((receiver === "this" || receiver === "self" || receiver === "cls" || receiver === "Self") && enclosingClass) {
-        const classMethod = findClassMethodInFile(fileId, enclosingClass, calleeName);
-        if (classMethod) {
+        const hierRes = findMethodAlongHierarchy(fileId, enclosingClass, calleeName, callSite);
+        if (hierRes.sym) {
           resolutionStatus = "resolved";
-          calleeSymbolId = classMethod.id;
-          targetFileId = fileId;
-          targetRelativePath = relativePath;
-          resolutionMethod = "same_class_method";
+          calleeSymbolId = hierRes.sym.id;
+          targetFileId = hierRes.targetFileId || fileId;
+          targetRelativePath = fileById.get(targetFileId)?.identity.relativePath || relativePath;
+          resolutionMethod = targetFileId === fileId && hierRes.sym.className === enclosingClass
+            ? "same_class_method"
+            : "inherited_class_method";
+        } else if (hierRes.isAmbiguous) {
+          resolutionStatus = "ambiguous";
+          resolutionMethod = "ambiguous_overload";
+        }
+      } else if ((receiver === "super" || receiver === "super()" || receiver === "base" || receiver === "parent") && enclosingClass) {
+        const superRes = findMethodAlongHierarchy(fileId, enclosingClass, calleeName, callSite, { startAtParent: true });
+        if (superRes.sym) {
+          resolutionStatus = "resolved";
+          calleeSymbolId = superRes.sym.id;
+          targetFileId = superRes.targetFileId || fileId;
+          targetRelativePath = fileById.get(targetFileId)?.identity.relativePath || relativePath;
+          resolutionMethod = "super_method_call";
+        } else if (superRes.isAmbiguous) {
+          resolutionStatus = "ambiguous";
+          resolutionMethod = "ambiguous_overload";
+        }
+      } else if (receiver === "exports" || receiver === "module.exports") {
+        const selfExp = resolveFileExportCallable(fileId, calleeName);
+        if (!selfExp.isAmbiguous && selfExp.matches.length === 1) {
+          resolutionStatus = "resolved";
+          calleeSymbolId = selfExp.matches[0].sym.id;
+          targetFileId = selfExp.matches[0].fileId;
+          targetRelativePath = fileById.get(targetFileId)?.identity.relativePath || relativePath;
+          resolutionMethod = targetFileId === fileId ? "same_file_declaration" : "cross_file_reexport";
         }
       } else if (receiver) {
         // Explicit scoped/static call on same-file class/struct/namespace (e.g. User::new(), Helper.run())
-        const localScoped = findClassMethodInFile(fileId, receiver, calleeName);
-        if (localScoped) {
+        const localScopedRes = resolveClassMethodInFile(fileId, receiver, calleeName, callSite);
+        if (localScopedRes.sym) {
           resolutionStatus = "resolved";
-          calleeSymbolId = localScoped.id;
+          calleeSymbolId = localScopedRes.sym.id;
           targetFileId = fileId;
           targetRelativePath = relativePath;
           resolutionMethod = "same_file_scoped_call";
+        } else if (localScopedRes.isAmbiguous) {
+          resolutionStatus = "ambiguous";
+          resolutionMethod = "ambiguous_overload";
         } else {
           // Local instance variable statically instantiated from a known class
           const scopeKey = callerName || "(top-level)";
           const cleanReceiver = receiver.replace(/^\$/, "");
-          const fileScopeHints = isJsTs ? hintsByFile.get(fileId)?.scopeVarHints?.[scopeKey] : null;
-          const isConflictedInScope = Boolean(
-            fileScopeHints &&
-              ((Object.prototype.hasOwnProperty.call(fileScopeHints, receiver) &&
-                fileScopeHints[receiver] === null) ||
-                (Object.prototype.hasOwnProperty.call(fileScopeHints, cleanReceiver) &&
-                  fileScopeHints[cleanReceiver] === null))
-          );
-          const boundClass =
-            !isConflictedInScope &&
-            (localClassBindingsByScope.get(scopeKey)?.get(receiver) ||
-              localClassBindingsByScope.get(scopeKey)?.get(cleanReceiver));
+          let boundClass = null;
+          if (isJsTs) {
+            const fileScopeHints = hintsByFile.get(fileId)?.scopeVarHints?.[scopeKey];
+            const isConflictedInScope = Boolean(
+              fileScopeHints &&
+                ((Object.prototype.hasOwnProperty.call(fileScopeHints, receiver) &&
+                  fileScopeHints[receiver] === null) ||
+                  (Object.prototype.hasOwnProperty.call(fileScopeHints, cleanReceiver) &&
+                    fileScopeHints[cleanReceiver] === null))
+            );
+            const blockOk = isJsBlockVarVisible(scopeKey, cleanReceiver, location?.byteOffsetStart);
+            if (!isConflictedInScope && blockOk) {
+              boundClass =
+                localClassBindingsByScope.get(scopeKey)?.get(receiver) ||
+                localClassBindingsByScope.get(scopeKey)?.get(cleanReceiver) ||
+                null;
+            }
+          } else {
+            const snap = nonJsBindingsAtCall.get(callSite);
+            boundClass = snap ? (snap.get(receiver) || snap.get(cleanReceiver) || null) : null;
+          }
           if (boundClass) {
-            const instMethod = findClassMethodInFile(boundClass.targetFileId, boundClass.className, calleeName);
-            if (instMethod) {
+            const instMethodRes = findMethodAlongHierarchy(boundClass.targetFileId, boundClass.className, calleeName, callSite);
+            if (instMethodRes.sym) {
               resolutionStatus = "resolved";
-              calleeSymbolId = instMethod.id;
-              targetFileId = boundClass.targetFileId;
-              targetRelativePath = boundClass.targetRelativePath;
+              calleeSymbolId = instMethodRes.sym.id;
+              targetFileId = instMethodRes.targetFileId || boundClass.targetFileId;
+              targetRelativePath = fileById.get(targetFileId)?.identity.relativePath || boundClass.targetRelativePath;
               resolutionMethod = "local_instance_method";
+            } else if (instMethodRes.isAmbiguous) {
+              resolutionStatus = "ambiguous";
+              resolutionMethod = "ambiguous_overload";
             }
           }
         }
@@ -2260,45 +3247,52 @@ function buildRepositoryCallGraph({
         } else if (isMemberCall && receiver && importBindings.namespaceBindings.has(receiver)) {
           const ns = importBindings.namespaceBindings.get(receiver);
           const matches = [];
+          let nsAmbiguous = false;
           for (const tId of ns.targetFileIds) {
-            const tSyms = (symbolsByFileAndName.get(tId)?.get(calleeName) || []).filter(
-              (s) => CALLABLE_KINDS.has(s.kind) && s.kind !== "method"
-            );
-            for (const m of tSyms) matches.push({ sym: m, fileId: tId });
-            if (matches.length === 0) {
-              const allMatching = (symbolsByFileAndName.get(tId)?.get(calleeName) || []).filter((s) => CALLABLE_KINDS.has(s.kind));
-              for (const m of allMatching) matches.push({ sym: m, fileId: tId });
+            const expRes = resolveFileExportCallable(tId, calleeName);
+            if (expRes.isAmbiguous) {
+              nsAmbiguous = true;
+              break;
             }
+            for (const m of expRes.matches) matches.push(m);
           }
-          if (matches.length === 1) {
+          if (!nsAmbiguous && matches.length === 1) {
             resolutionStatus = "resolved";
             calleeSymbolId = matches[0].sym.id;
             targetFileId = matches[0].fileId;
             targetRelativePath = fileById.get(matches[0].fileId)?.identity.relativePath || ns.targetRelativePath;
             resolutionMethod = "cross_file_namespace_call";
-          } else if (matches.length > 1) {
+          } else if (nsAmbiguous || matches.length > 1) {
             resolutionStatus = "ambiguous";
             resolutionMethod = "multiple_namespace_candidates";
           }
         } else if (isMemberCall && receiver && importBindings.namedBindings.has(receiver)) {
           // Static/scoped call on an imported class/alias (e.g. H::run() where H aliases App\Utils\Helper)
           const clsBinding = importBindings.namedBindings.get(receiver);
-          const clsMethod = findClassMethodInFile(
+          const clsMethodRes = resolveClassMethodInFile(
             clsBinding.targetFileId,
             clsBinding.originalName || receiver,
-            calleeName
+            calleeName,
+            callSite
           );
-          if (clsMethod) {
+          if (clsMethodRes.sym) {
             resolutionStatus = "resolved";
-            calleeSymbolId = clsMethod.id;
+            calleeSymbolId = clsMethodRes.sym.id;
             targetFileId = clsBinding.targetFileId;
             targetRelativePath = clsBinding.targetRelativePath;
             resolutionMethod = "cross_file_scoped_call";
+          } else if (clsMethodRes.isAmbiguous) {
+            resolutionStatus = "ambiguous";
+            resolutionMethod = "ambiguous_overload";
           }
         } else if (!isMemberCall && importBindings.packageWildcardFileIds.length > 0) {
           const pkgMatches = [];
           for (const pId of importBindings.packageWildcardFileIds) {
-            const tSyms = (symbolsByFileAndName.get(pId)?.get(calleeName) || []).filter((s) => CALLABLE_KINDS.has(s.kind));
+            const tSyms = (symbolsByFileAndName.get(pId)?.get(calleeName) || []).filter((s) =>
+              isConstructorCall
+                ? (s.kind === "class" || s.kind === "struct" || s.kind === "function")
+                : (CALLABLE_KINDS.has(s.kind) && s.kind !== "method")
+            );
             for (const m of tSyms) pkgMatches.push({ sym: m, fileId: pId });
           }
           if (pkgMatches.length === 1) {
@@ -2316,7 +3310,7 @@ function buildRepositoryCallGraph({
           for (const depEdge of fileEdges) {
             if (depEdge.resolved && !depEdge.isExternal && depEdge.importType === "c_include" && depEdge.targetFileId) {
               const hdrSyms = (symbolsByFileAndName.get(depEdge.targetFileId)?.get(calleeName) || []).filter(
-                (s) => CALLABLE_KINDS.has(s.kind)
+                (s) => CALLABLE_KINDS.has(s.kind) && s.kind !== "method"
               );
               for (const hSym of hdrSyms) headerMatches.push({ sym: hSym, fileId: depEdge.targetFileId });
             }
@@ -2327,6 +3321,18 @@ function buildRepositoryCallGraph({
             targetFileId = headerMatches[0].fileId;
             targetRelativePath = fileById.get(headerMatches[0].fileId)?.identity.relativePath || null;
             resolutionMethod = "cross_file_include";
+          } else if (headerMatches.length > 1) {
+            const ov = selectOverloadCandidate(headerMatches.map((h) => h.sym), callSite);
+            if (ov.sym) {
+              resolutionStatus = "resolved";
+              calleeSymbolId = ov.sym.id;
+              targetFileId = ov.sym.fileId;
+              targetRelativePath = fileById.get(ov.sym.fileId)?.identity.relativePath || null;
+              resolutionMethod = "cross_file_include";
+            } else if (ov.isAmbiguous) {
+              resolutionStatus = "ambiguous";
+              resolutionMethod = "ambiguous_overload";
+            }
           }
         }
       }
@@ -2335,31 +3341,47 @@ function buildRepositoryCallGraph({
       let resolvedBuiltinChain = false;
       if (resolutionStatus === "unresolved" && isJsTs && isMemberCall && callSite.receiverExpr) {
         const scopeKey = callerName || "(top-level)";
+        const callOffset = location?.byteOffsetStart;
+        const rawScopeBindings = localClassBindingsByScope.get(scopeKey);
+        let filteredLocalBindings = null;
+        if (rawScopeBindings && rawScopeBindings.size > 0) {
+          filteredLocalBindings = new Map();
+          for (const [vk, vv] of rawScopeBindings.entries()) {
+            if (isJsBlockVarVisible(scopeKey, vk, callOffset)) {
+              filteredLocalBindings.set(vk, vv);
+            }
+          }
+        }
         const recvType = resolveExprType(
           fileId,
           scopeKey,
           enclosingClass || null,
           callSite.receiverExpr,
           {
-            localBindings: localClassBindingsByScope.get(scopeKey) || null,
+            localBindings: filteredLocalBindings,
             shadowedBuiltins: callSiteShadows || new Set(),
+            callSiteOffset: callOffset,
           }
         );
         if (recvType && recvType.kind === "class") {
-          const instMethod = findClassMethodInFile(
+          const instRes = findMethodAlongHierarchy(
             recvType.targetFileId,
             recvType.className,
-            calleeName
+            calleeName,
+            callSite
           );
-          if (instMethod) {
+          if (instRes.sym) {
             resolutionStatus = "resolved";
-            calleeSymbolId = instMethod.id;
-            targetFileId = recvType.targetFileId;
-            targetRelativePath = recvType.targetRelativePath;
+            calleeSymbolId = instRes.sym.id;
+            targetFileId = instRes.targetFileId || recvType.targetFileId;
+            targetRelativePath = fileById.get(targetFileId)?.identity.relativePath || recvType.targetRelativePath;
             resolutionMethod =
               callSite.receiverExpr.kind === "identifier"
                 ? "local_instance_method"
                 : "chained_method_call";
+          } else if (instRes.isAmbiguous) {
+            resolutionStatus = "ambiguous";
+            resolutionMethod = "ambiguous_overload";
           }
         } else if (recvType && recvType.kind === "builtin") {
           const proto = JS_BUILTIN_PROTOTYPES.get(recvType.builtinType);
@@ -2431,7 +3453,9 @@ function buildRepositoryCallGraph({
       if (resolutionStatus === "unresolved") {
         if (!isMemberCall) {
           const allCandidates = (symbolsByName.get(calleeName) || []).filter(
-            (s) => s.kind === "function" || s.kind === "method" || s.kind === "arrow"
+            (s) =>
+              (s.kind === "function" || s.kind === "arrow" || s.kind === "class" || s.kind === "struct") &&
+              areLanguagesCompatible(fileLang, fileLangById.get(s.fileId))
           );
           if (allCandidates.length > 1) {
             resolutionStatus = "ambiguous";

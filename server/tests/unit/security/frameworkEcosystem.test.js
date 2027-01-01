@@ -114,6 +114,93 @@ def greet():
     assert.ok(findings.some((f) => f.sinkCategory === "xss" && f.status === "confirmed"));
   });
 
+  await runAsyncTest("Next.js nextUrl.searchParams, PHP Laravel $request->input, and Spring Kotlin @RequestParam detect flows", async () => {
+    const nextCode = await analyzeSnippet(
+      `
+import { NextRequest } from "next/server";
+export function GET(req: NextRequest, db: any) {
+  const q = req.nextUrl.searchParams.get("q");
+  db.query("SELECT * FROM items WHERE name = " + q);
+}`,
+      { originalName: "route.ts", filename: "route.ts", relativePath: "app/api/route.ts" }
+    );
+    assert.ok(
+      nextCode.taintAnalysis.flatMap((t) => t.findings).some((f) => f.sinkCategory === "sql_injection" && f.status === "confirmed"),
+      "Next.js nextUrl.searchParams.get() must detect confirmed SQLi"
+    );
+
+    const phpCode = await analyzeSnippet(
+      `<?php
+use Illuminate\\Http\\Request;
+function show($request, $pdo) {
+  $id = $request->input("id");
+  $pdo->query("SELECT * FROM users WHERE id = " . $id);
+}`,
+      { originalName: "UserController.php", filename: "UserController.php", relativePath: "UserController.php" }
+    );
+    assert.ok(
+      phpCode.taintAnalysis.flatMap((t) => t.findings).some((f) => f.sinkCategory === "sql_injection" && f.status === "confirmed"),
+      "PHP Laravel $request->input() to $pdo->query() must detect confirmed SQLi"
+    );
+
+    const ktCode = await analyzeSnippet(
+      `
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestParam
+class UserController {
+  @GetMapping("/find")
+  fun find(@RequestParam q: String, stmt: Statement) {
+    stmt.executeQuery("SELECT * FROM u WHERE n = " + q)
+  }
+}`,
+      { originalName: "UserController.kt", filename: "UserController.kt", relativePath: "UserController.kt" }
+    );
+    assert.ok(
+      ktCode.taintAnalysis.flatMap((t) => t.findings).some((f) => f.sinkCategory === "sql_injection" && f.status === "confirmed"),
+      "Spring Kotlin @RequestParam q: String must taint Statement.executeQuery"
+    );
+  });
+
+  await runAsyncTest("Go QueryContext uses arg 1 for SQL/parameterization and non-placeholder multi-arg SQL stays unsanitized", async () => {
+    const goVuln = await analyzeSnippet(
+      `package main
+import "database/sql"
+func get(db *sql.DB, req *http.Request) {
+  id := req.URL.Query().Get("id")
+  db.QueryContext(ctx, "SELECT * FROM u WHERE id = " + id)
+}`,
+      { originalName: "vuln.go", filename: "vuln.go", relativePath: "vuln.go" }
+    );
+    assert.ok(
+      goVuln.taintAnalysis.flatMap((t) => t.findings).some((f) => f.sinkCategory === "sql_injection" && f.status === "confirmed"),
+      "Go QueryContext(ctx, taintedQuery) must flag confirmed SQLi on arg 1"
+    );
+
+    const goSafe = await analyzeSnippet(
+      `package main
+import "database/sql"
+func getSafe(db *sql.DB, req *http.Request) {
+  id := req.URL.Query().Get("id")
+  db.QueryContext(ctx, "SELECT * FROM u WHERE id = $1", id)
+}`,
+      { originalName: "safe.go", filename: "safe.go", relativePath: "safe.go" }
+    );
+    assert.ok(
+      goSafe.taintAnalysis.flatMap((t) => t.findings).some((f) => f.sinkCategory === "sql_injection" && f.status === "sanitized"),
+      "Go QueryContext(ctx, placeholderQuery, id) must mark parameterized query safe"
+    );
+
+    const jsNoPlaceholder = await analyzeSnippet(
+      `
+function listUsers(req, db) {
+  db.query("SELECT * FROM users", req.query.id);
+}`,
+      { originalName: "no_ph.js", filename: "no_ph.js", relativePath: "no_ph.js" }
+    );
+    const fakeSan = jsNoPlaceholder.taintAnalysis.flatMap((t) => t.findings).filter((f) => f.status === "sanitized");
+    assert.strictEqual(fakeSan.length, 0, "Multi-arg SQL without placeholders must not be marked sanitized");
+  });
+
   finish();
 }
 

@@ -147,7 +147,7 @@ module.exports = [
     sanitizerContext: "path_basename",
     match: {
       nodeKind: "call",
-      callees: ["basename", "realpath"],
+      callees: ["basename"],
       allowBareCall: true,
     },
   },

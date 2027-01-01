@@ -590,6 +590,296 @@ export function caller(dynObj) {
     assert.strictEqual(dedupGraph.edges.length, recOnlyCount, "Duplicate call site entries on the same line must be deduplicated");
   });
 
+  // 11. Phase 2 Task 2.1 Cross-Language Resolution Regressions
+  await test("Go external package does not collide with local suffix; Python/Rust/PHP edge fixes hold", async () => {
+    const goMod = await analyzeRepoFile(`module github.com/acme/shop\n\ngo 1.22\n`, "go.mod");
+    const localErrGo = await analyzeRepoFile(`package errors\nfunc LocalWrap() {}\n`, "internal/errors/err.go");
+    const mainGo = await analyzeRepoFile(
+      `package main\nimport "github.com/pkg/errors"\nfunc main() { errors.Wrap() }\n`,
+      "cmd/main.go"
+    );
+
+    const pyInit = await analyzeRepoFile(``, "pkg/__init__.py");
+    const pySubmod = await analyzeRepoFile(`def sub_helper():\n    return 1\n`, "pkg/submod.py");
+    const pyApp = await analyzeRepoFile(`from . import submod\n`, "pkg/app.py");
+
+    const rsFoo = await analyzeRepoFile(`use self::sub::Item;\n`, "src/foo.rs");
+    const rsSub = await analyzeRepoFile(`pub struct Item {}\n`, "src/foo/sub.rs");
+
+    const otherPhp = await analyzeRepoFile(`<?php\nnamespace Other;\nclass User {}\n`, "src/MyApp/User.php");
+    const callerPhp = await analyzeRepoFile(
+      `<?php\nuse App\\User;\nrequire 'sub/../../../outside/secret.php';\n`,
+      "src/app.php"
+    );
+
+    const index = buildRepositoryIndex({
+      files: [goMod, localErrGo, mainGo, pyInit, pySubmod, pyApp, rsFoo, rsSub, otherPhp, callerPhp],
+    });
+    assertAllCallAndDepIdsInInventory(index);
+    const edges = index.dependencies.resolvedGraph.edges;
+
+    // 1) Go external "github.com/pkg/errors" must stay external despite internal/errors/err.go
+    const goPkgErr = edges.find((e) => e.sourceRelativePath === "cmd/main.go" && e.targetModule === "github.com/pkg/errors");
+    assert(goPkgErr && goPkgErr.isExternal === true && goPkgErr.targetRelativePath === null);
+
+    // 2) Python `from . import submod` must resolve pkg/submod.py cleanly without UNRESOLVED_SYMBOL noise
+    const pyRel = edges.find((e) => e.sourceRelativePath === "pkg/app.py" && e.targetModule === ".");
+    assert(pyRel && pyRel.resolved && pyRel.targetRelativePath === "pkg/submod.py");
+    assert.strictEqual(
+      pyRel.resolvedSymbols.some((s) => s.status === "unresolved"),
+      false,
+      "from . import submod must not emit unresolved symbol warnings for '.' or 'submod'"
+    );
+    assert(pyRel.resolvedSymbols.some((s) => s.importedName === "submod" && s.status === "namespace"));
+
+    // 3) Rust `use self::sub::Item` in non-mod.rs file src/foo.rs resolves src/foo/sub.rs
+    const rsSelf = edges.find((e) => e.sourceRelativePath === "src/foo.rs" && e.targetModule === "self::sub::Item");
+    assert(rsSelf && rsSelf.resolved && rsSelf.targetRelativePath === "src/foo/sub.rs");
+    assert(rsSelf.resolvedSymbols.some((s) => s.importedName === "Item" && s.status === "resolved"));
+
+    // 4) PHP `use App\User` must not falsely match `src/MyApp/User.php` across missing '/' boundary
+    const phpUse = edges.find((e) => e.sourceRelativePath === "src/app.php" && e.targetModule === "App\\User");
+    assert(phpUse && phpUse.isExternal === true && phpUse.targetRelativePath === null);
+
+    // 5) PHP bare `require 'sub/../../../outside/secret.php'` must reject repo-root traversal
+    const phpTrav = edges.find(
+      (e) => e.sourceRelativePath === "src/app.php" && e.targetModule === "sub/../../../outside/secret.php"
+    );
+    assert(phpTrav && !phpTrav.resolved && phpTrav.resolutionError === "PATH_TRAVERSAL_OUTSIDE_REPOSITORY");
+
+    // 6) Ambiguous multi-candidate Java suffix match reports AMBIGUOUS_MODULE rather than picking first match silently
+    const javaModA = await analyzeRepoFile(`public class Dup {}\n`, "modA/sub/Dup.java");
+    const javaModB = await analyzeRepoFile(`public class Dup {}\n`, "modB/sub/Dup.java");
+    const javaCaller = await analyzeRepoFile(`import sub.Dup;\npublic class Main {}\n`, "Main.java");
+    const ambigIndex = buildRepositoryIndex({ files: [javaModA, javaModB, javaCaller] });
+    const ambigDep = ambigIndex.dependencies.resolvedGraph.edges.find(
+      (e) => e.sourceRelativePath === "Main.java" && e.targetModule === "sub.Dup"
+    );
+    assert(ambigDep && !ambigDep.resolved && ambigDep.resolutionError === "AMBIGUOUS_MODULE");
+  });
+
+  // 12. Phase 2 Task 2.2 Overload Resolution & Cross-Language Method Collision Regressions
+  await test("Overloaded Java/C++/C# methods resolve by arity/types while genuine ties stay ambiguous", async () => {
+    const overloadJava = await analyzeRepoFile(
+      `
+public class OverloadJava {
+  public void log(int a) {}
+  public void log(String s) {}
+  public void log(int a, int b) {}
+  public void run(Object unknownVal) {
+    this.log("hi");
+    this.log(1, 2);
+    this.log(unknownVal);
+  }
+}
+`,
+      "src/OverloadJava.java"
+    );
+    const overloadCs = await analyzeRepoFile(
+      `
+namespace App {
+  public class OverloadCs {
+    public void Send(string s) {}
+    public void Send(int code, string msg) {}
+    public void Exec() {
+      this.Send("ok");
+      this.Send(200, "ok");
+    }
+  }
+}
+`,
+      "src/OverloadCs.cs"
+    );
+    const overloadCpp = await analyzeRepoFile(
+      `
+class OverloadCpp {
+public:
+  void emit(int x) {}
+  void emit(int x, int y) {}
+  void run() {
+    this->emit(1);
+    this->emit(1, 2);
+  }
+};
+`,
+      "src/OverloadCpp.cpp"
+    );
+
+    const index = buildRepositoryIndex({ files: [overloadJava, overloadCs, overloadCpp] });
+    assertAllCallAndDepIdsInInventory(index);
+
+    const javaEdges = index.callGraph.edges.filter((e) => e.sourceRelativePath === "src/OverloadJava.java");
+    const jStr = javaEdges.find((e) => e.line === 7);
+    const jTwo = javaEdges.find((e) => e.line === 8);
+    const jAmb = javaEdges.find((e) => e.line === 9);
+    assert(jStr && jStr.status === "resolved" && jStr.calleeSymbolId.endsWith("@L4"));
+    assert(jTwo && jTwo.status === "resolved" && jTwo.calleeSymbolId.endsWith("@L5"));
+    assert(jAmb && jAmb.status === "ambiguous" && jAmb.resolutionMethod === "ambiguous_overload");
+
+    const csEdges = index.callGraph.edges.filter((e) => e.sourceRelativePath === "src/OverloadCs.cs");
+    const cs1 = csEdges.find((e) => e.line === 7);
+    const cs2 = csEdges.find((e) => e.line === 8);
+    assert(cs1 && cs1.status === "resolved" && cs1.calleeSymbolId.endsWith("@L4"));
+    assert(cs2 && cs2.status === "resolved" && cs2.calleeSymbolId.endsWith("@L5"));
+
+    const cppEdges = index.callGraph.edges.filter((e) => e.sourceRelativePath === "src/OverloadCpp.cpp");
+    const cpp1 = cppEdges.find((e) => e.line === 7);
+    const cpp2 = cppEdges.find((e) => e.line === 8);
+    assert(cpp1 && cpp1.status === "resolved" && cpp1.calleeSymbolId.endsWith("@L4"));
+    assert(cpp2 && cpp2.status === "resolved" && cpp2.calleeSymbolId.endsWith("@L5"));
+  });
+
+  // 13. Phase 2 Task 2.3 Cross-Language Inheritance, Receiver Bindings & Stale Reassignment Regressions
+  await test("Inheritance hierarchy, non-JS stale reassignment, C#/Rust/Go/C++ receivers & header/source split", async () => {
+    const pyCode = await analyzeRepoFile(
+      `
+class BasePy:
+  def greet(self): return 1
+class SubPy(BasePy):
+  def run(self):
+    self.greet()
+    super().greet()
+def stale_check():
+  u = BasePy()
+  u.greet()
+  u = fetch_unknown()
+  u.greet()
+`,
+      "src/py_oo.py"
+    );
+    const javaCode = await analyzeRepoFile(
+      `
+class BaseJ { void ok() {} }
+class SubJ extends BaseJ { void run() { super.ok(); } }
+`,
+      "src/SubJ.java"
+    );
+    const csCode = await analyzeRepoFile(
+      `
+class BaseCs { public void Check() {} }
+class SubCs : BaseCs {
+  public void Run() {
+    base.Check();
+    var v = new BaseCs();
+    v.Check();
+  }
+}
+`,
+      "src/SubCs.cs"
+    );
+    const ktCode = await analyzeRepoFile(
+      `open class BaseKt { fun ping() {} }\nclass SubKt : BaseKt() { fun go() { super.ping() } }\n`,
+      "src/SubKt.kt"
+    );
+    const phpCode = await analyzeRepoFile(
+      `<?php\nclass BasePhp { public function ping() {} }\nclass SubPhp extends BasePhp { public function go() { parent::ping(); } }\n`,
+      "src/SubPhp.php"
+    );
+    const swiftCode = await analyzeRepoFile(
+      `class BaseSw { func ping() {} }\nclass SubSw: BaseSw { func go() { super.ping() } }\n`,
+      "src/SubSw.swift"
+    );
+    const goCode = await analyzeRepoFile(
+      `
+package main
+type Account struct {}
+func (a *Account) Validate() {}
+func (a *Account) Save() { a.Validate() }
+func main() {
+  acc := Account{}
+  acc.Save()
+}
+`,
+      "src/account.go"
+    );
+    const rsCode = await analyzeRepoFile(
+      `
+pub struct Session {}
+impl Session {
+  pub fn create() -> Self { Session {} }
+  pub fn save(&self) {}
+}
+fn run_rs() {
+  let s = Session::create();
+  s.save();
+  let mut s2 = Session {};
+  s2 = unknown_call();
+  s2.save();
+}
+`,
+      "src/session.rs"
+    );
+    const cppHdr = await analyzeRepoFile(
+      `class BaseCpp { public: void boot() {} };\nclass Engine : public BaseCpp { public: void helper() {} void step(); };\n`,
+      "src/engine.hpp"
+    );
+    const cppSrc = await analyzeRepoFile(
+      `
+#include "engine.hpp"
+void Engine::step() {
+  this->helper();
+  this->boot();
+}
+void run_cpp() {
+  Engine* e = new Engine();
+  e->step();
+  Engine e2;
+  e2.helper();
+}
+`,
+      "src/engine.cpp"
+    );
+
+    const index = buildRepositoryIndex({
+      files: [pyCode, javaCode, csCode, ktCode, phpCode, swiftCode, goCode, rsCode, cppHdr, cppSrc],
+    });
+    assertAllCallAndDepIdsInInventory(index);
+
+    // Go & Rust remain free of classical extends
+    const goAccSym = index.symbols.items.find((s) => s.relativePath === "src/account.go" && s.name === "Account");
+    const rsSessSym = index.symbols.items.find((s) => s.relativePath === "src/session.rs" && s.name === "Session");
+    assert(goAccSym && !goAccSym.extends && rsSessSym && !rsSessSym.extends);
+
+    // Python inherited + super + non-JS stale reassignment invalidation
+    const pySelf = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/py_oo.py" && e.line === 6);
+    const pySuper = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/py_oo.py" && e.line === 7);
+    const pyValid = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/py_oo.py" && e.line === 10);
+    const pyStale = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/py_oo.py" && e.line === 12);
+    assert(pySelf && pySelf.status === "resolved" && pySelf.calleeSymbolId.includes("BasePy.greet"));
+    assert(pySuper && pySuper.status === "resolved" && pySuper.calleeSymbolId.includes("BasePy.greet"));
+    assert(pyValid && pyValid.status === "resolved" && pyValid.calleeSymbolId.includes("BasePy.greet"));
+    assert(pyStale && pyStale.status === "unresolved", "Non-JS reassigned variable must not keep stale class binding");
+
+    // Java, C# (incl. equals_value_clause var v = new BaseCs()), Kotlin, PHP, Swift super/base/parent
+    assert(index.callGraph.edges.some((e) => e.sourceRelativePath === "src/SubJ.java" && e.receiver === "super" && e.status === "resolved"));
+    const csVarCall = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/SubCs.cs" && e.receiver === "v" && e.calleeName === "Check");
+    const csBaseCall = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/SubCs.cs" && e.receiver === "base" && e.calleeName === "Check");
+    assert(csVarCall && csVarCall.status === "resolved" && csBaseCall && csBaseCall.status === "resolved");
+    assert(index.callGraph.edges.some((e) => e.sourceRelativePath === "src/SubKt.kt" && e.receiver === "super" && e.status === "resolved"));
+    assert(index.callGraph.edges.some((e) => e.sourceRelativePath === "src/SubPhp.php" && e.receiver === "parent" && e.status === "resolved"));
+    assert(index.callGraph.edges.some((e) => e.sourceRelativePath === "src/SubSw.swift" && e.receiver === "super" && e.status === "resolved"));
+
+    // Go method receiver & struct literal
+    const goVal = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/account.go" && e.callerName === "Account.Save" && e.calleeName === "Validate");
+    const goSave = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/account.go" && e.callerName === "main" && e.calleeName === "Save");
+    assert(goVal && goVal.status === "resolved" && goSave && goSave.status === "resolved");
+
+    // Rust let_declaration factory & struct literal invalidation
+    const rsValid = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/session.rs" && e.receiver === "s" && e.calleeName === "save");
+    const rsStale = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/session.rs" && e.receiver === "s2" && e.calleeName === "save");
+    assert(rsValid && rsValid.status === "resolved" && rsStale && rsStale.status === "unresolved");
+
+    // C++ out-of-line method, header inheritance, init_declarator new Engine(), and stack declaration Engine e2
+    const cppThisHelper = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/engine.cpp" && e.receiver === "this" && e.calleeName === "helper");
+    const cppThisBoot = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/engine.cpp" && e.receiver === "this" && e.calleeName === "boot");
+    const cppPtrStep = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/engine.cpp" && e.receiver === "e" && e.calleeName === "step");
+    const cppStackHelper = index.callGraph.edges.find((e) => e.sourceRelativePath === "src/engine.cpp" && e.receiver === "e2" && e.calleeName === "helper");
+    assert(cppThisHelper && cppThisHelper.status === "resolved");
+    assert(cppThisBoot && cppThisBoot.status === "resolved");
+    assert(cppPtrStep && cppPtrStep.status === "resolved");
+    assert(cppStackHelper && cppStackHelper.status === "resolved");
+  });
+
   finish("Point 2 Results");
 }
 

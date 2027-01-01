@@ -55,9 +55,26 @@ module.exports = [
     match: {
       nodeKind: "call",
       modules: ["database/sql", "github.com/jmoiron/sqlx"],
-      callees: ["Query", "QueryRow", "Exec", "QueryContext", "ExecContext"],
+      callees: ["Query", "QueryRow", "Exec"],
       exactReceivers: ["db", "tx", "conn", "sqlx"],
       sensitiveArgs: [0],
+    },
+  },
+  {
+    id: "go.sink.sql_context",
+    kind: "sink",
+    category: "sql_injection",
+    severity: "high",
+    cwe: "CWE-89",
+    owasp: "A03:2021-Injection",
+    languages: LANGS,
+    supportsParameterization: true,
+    match: {
+      nodeKind: "call",
+      modules: ["database/sql", "github.com/jmoiron/sqlx"],
+      callees: ["QueryContext", "QueryRowContext", "ExecContext"],
+      exactReceivers: ["db", "tx", "conn", "sqlx"],
+      sensitiveArgs: [1],
     },
   },
   {
@@ -129,7 +146,7 @@ module.exports = [
     match: {
       nodeKind: "call",
       modules: ["path/filepath"],
-      callees: ["Base", "Clean"],
+      callees: ["Base"],
       exactReceivers: ["filepath"],
     },
   },

@@ -59,7 +59,7 @@ function mergeTwoStates(a, b) {
 /**
  * Evaluates what a callee returns for a specific call site's argument states.
  */
-function evaluateCalleeReturnForCall(calleeSummary, argStates, edgeInfo, resolvedReturnState) {
+function evaluateCalleeReturnForCall(calleeSummary, argStates, edgeInfo, resolvedReturnState, callSiteReturnStates = null) {
   if (!calleeSummary || !calleeSummary.returnSummary) return null;
   const rs = calleeSummary.returnSummary;
   const candidates = [];
@@ -105,6 +105,17 @@ function evaluateCalleeReturnForCall(calleeSummary, argStates, edgeInfo, resolve
   }
 
   for (const pd of rs.paramDeps || []) {
+    if (
+      resolvedReturnState &&
+      resolvedReturnState.source &&
+      !pd.hasDirectParamFlow &&
+      Array.isArray(pd.viaCallSiteKeys) &&
+      pd.viaCallSiteKeys.length > 0 &&
+      callSiteReturnStates &&
+      pd.viaCallSiteKeys.every((k) => callSiteReturnStates.has(k))
+    ) {
+      continue;
+    }
     const argSt = argStates[pd.paramIndex];
     if (!argSt || !argSt.source) continue;
     const combinedSan = unionSanitizedSets(normalizeSanitizedSet(argSt.sanitizedFor), normalizeSanitizedSet(pd.sanitizedFor));
@@ -396,7 +407,8 @@ function solveInterproceduralTaint({
         calleeSum,
         concreteArgStates,
         target.edge,
-        returnTaintStates.get(target.targetId) || null
+        returnTaintStates.get(target.targetId) || null,
+        callSiteReturnStates
       );
       if (siteReturn) {
         const prevSite = callSiteReturnStates.get(call.callSiteKey);

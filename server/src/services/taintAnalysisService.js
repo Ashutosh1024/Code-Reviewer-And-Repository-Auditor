@@ -39,6 +39,7 @@ const CALL_NODE_TYPES = new Set([
   "invocation_expression",
   "function_call_expression",
   "member_call_expression",
+  "nullsafe_member_call_expression",
   "scoped_call_expression",
 ]);
 
@@ -273,16 +274,31 @@ function extractCallInfo(callNode) {
       calleeName = callNode.namedChild(0).text;
       fullName = calleeName;
     }
-  } else if (callNode.type === "member_call_expression" || callNode.type === "scoped_call_expression") {
+  } else if (
+    callNode.type === "member_call_expression" ||
+    callNode.type === "nullsafe_member_call_expression" ||
+    callNode.type === "scoped_call_expression"
+  ) {
     const objNode = callNode.childForFieldName("object") || callNode.childForFieldName("scope") || callNode.namedChild(0);
     const nameNode = callNode.childForFieldName("name") || callNode.namedChild(1);
     receiverNode = objNode || null;
     receiver = objNode ? objNode.text : null;
     calleeName = nameNode ? nameNode.text : callNode.text;
-    fullName = receiver ? `${receiver}.${calleeName}` : calleeName;
+    const sep =
+      callNode.type === "scoped_call_expression"
+        ? "::"
+        : (callNode.type === "nullsafe_member_call_expression" ? "?->" : "->");
+    fullName = receiver ? `${receiver}${sep}${calleeName}` : calleeName;
   } else {
-    const fnNode = callNode.childForFieldName("function") || callNode.namedChild(0);
+    let fnNode = callNode.childForFieldName("function") || callNode.namedChild(0);
     if (!fnNode) return null;
+    var typeArgsText = null;
+    if (fnNode.type === "generic_function") {
+      const taNode = fnNode.childForFieldName("type_arguments");
+      typeArgsText = taNode ? taNode.text : null;
+      fnNode = fnNode.childForFieldName("function") || fnNode.namedChild(0);
+      if (!fnNode) return null;
+    }
     fullName = fnNode.text;
 
     if (VAR_IDENTIFIER_TYPES.has(fnNode.type) || fnNode.type === "property_identifier" || fnNode.type === "identifier_name" || fnNode.type === "name") {
@@ -376,6 +392,7 @@ function extractCallInfo(callNode) {
     receiver,
     receiverNode,
     fullName,
+    typeArgsText: typeof typeArgsText === "string" ? typeArgsText : null,
     args,
     rawArgs,
     isNew: false,
@@ -450,6 +467,7 @@ function identifySource(node, grammarId, options = {}) {
         if (
           callInfo.fullName === pattern ||
           matchesSourceBoundary(callInfo.fullName, pattern) ||
+          (pattern.includes(".") && callInfo.fullName && callInfo.fullName.endsWith(`.${pattern}`)) ||
           (!callInfo.receiver && callInfo.calleeName === pattern) ||
           (callInfo.receiver && matchesSourceBoundary(callInfo.receiver, pattern))
         ) {
@@ -753,11 +771,17 @@ function mergeParamDeps(listOfParamDepArrays) {
           paramName: p.paramName,
           sanitizedFor: new Set(p.sanitizedFor),
           isUnresolvedSanitization: Boolean(p.isUnresolvedSanitization),
+          hasDirectParamFlow: Boolean(p.hasDirectParamFlow),
+          viaCallSiteKeys: Array.isArray(p.viaCallSiteKeys) ? [...p.viaCallSiteKeys] : [],
           steps: [...(p.steps || [])].slice(-MAX_PATH_STEPS),
         });
       } else {
         const cur = byIdx.get(p.paramIndex);
         cur.isUnresolvedSanitization = cur.isUnresolvedSanitization || Boolean(p.isUnresolvedSanitization);
+        cur.hasDirectParamFlow = Boolean(cur.hasDirectParamFlow) || Boolean(p.hasDirectParamFlow);
+        cur.viaCallSiteKeys = Array.from(
+          new Set([...(cur.viaCallSiteKeys || []), ...(Array.isArray(p.viaCallSiteKeys) ? p.viaCallSiteKeys : [])])
+        );
         for (const c of Array.from(cur.sanitizedFor)) {
           if (!p.sanitizedFor || !p.sanitizedFor.has(c)) cur.sanitizedFor.delete(c);
         }
@@ -819,6 +843,7 @@ function combineTaintResults(results, contextNode = null, propagationLabel = "pr
   let hasUnresolved = false;
   let primarySource = tainted[0].source;
   let commonSanitized = new Set(tainted[0].sanitizedFor);
+  let confirmedExceptFor = null;
   const usedVarsSet = new Set();
   const combinedSteps = [];
 
@@ -830,9 +855,28 @@ function combineTaintResults(results, contextNode = null, propagationLabel = "pr
 
     if (r.isUnresolvedSanitization) {
       hasUnresolved = true;
-    } else if (!r.sanitizedFor || r.sanitizedFor.size === 0) {
-      hasRawConfirmed = true;
-      primarySource = r.source || primarySource;
+      if (r.confirmedExceptFor instanceof Set) {
+        if (confirmedExceptFor === null) {
+          confirmedExceptFor = new Set(r.confirmedExceptFor);
+        } else {
+          for (const cat of Array.from(confirmedExceptFor)) {
+            if (!r.confirmedExceptFor.has(cat)) confirmedExceptFor.delete(cat);
+          }
+        }
+      }
+    } else {
+      const rSan = r.sanitizedFor instanceof Set ? r.sanitizedFor : new Set();
+      if (confirmedExceptFor === null) {
+        confirmedExceptFor = new Set(rSan);
+      } else {
+        for (const cat of Array.from(confirmedExceptFor)) {
+          if (!rSan.has(cat)) confirmedExceptFor.delete(cat);
+        }
+      }
+      if (!r.sanitizedFor || r.sanitizedFor.size === 0) {
+        hasRawConfirmed = true;
+        primarySource = r.source || primarySource;
+      }
     }
 
     for (const cat of Array.from(commonSanitized)) {
@@ -860,6 +904,7 @@ function combineTaintResults(results, contextNode = null, propagationLabel = "pr
     isTainted: true,
     source: primarySource,
     sanitizedFor: commonSanitized,
+    confirmedExceptFor,
     isUnresolvedSanitization: hasRawConfirmed ? false : hasUnresolved,
     usedTaintedVars: Array.from(usedVarsSet),
     pathSteps: combinedSteps,
@@ -874,6 +919,7 @@ function cloneTaintMap(map) {
     copy.set(k, {
       ...state,
       sanitizedFor: new Set(state.sanitizedFor),
+      confirmedExceptFor: state.confirmedExceptFor instanceof Set ? new Set(state.confirmedExceptFor) : null,
       propagationPath: [...state.propagationPath],
       paramDeps: (state.paramDeps || []).map((p) => ({
         ...p,
@@ -904,6 +950,7 @@ function mergeTaintMaps(maps) {
       merged.set(key, {
         ...states[0],
         sanitizedFor: new Set(states[0].sanitizedFor),
+        confirmedExceptFor: states[0].confirmedExceptFor instanceof Set ? new Set(states[0].confirmedExceptFor) : null,
         propagationPath: [...states[0].propagationPath],
         paramDeps: (states[0].paramDeps || []).map((p) => ({
           ...p,
@@ -924,6 +971,7 @@ function mergeTaintMaps(maps) {
         isTainted: Boolean(s.source),
         source: s.source,
         sanitizedFor: s.sanitizedFor,
+        confirmedExceptFor: s.confirmedExceptFor instanceof Set ? s.confirmedExceptFor : null,
         isUnresolvedSanitization: s.isUnresolvedSanitization,
         usedTaintedVars: [s.variable],
         pathSteps: s.propagationPath,
@@ -938,6 +986,7 @@ function mergeTaintMaps(maps) {
       variable: states[0].variable,
       source: joined.source,
       sanitizedFor: joined.sanitizedFor,
+      confirmedExceptFor: joined.confirmedExceptFor instanceof Set ? joined.confirmedExceptFor : null,
       isUnresolvedSanitization: joined.isUnresolvedSanitization,
       propagationPath: joined.pathSteps,
       paramDeps: joined.paramDeps,
@@ -958,11 +1007,54 @@ function taintMapSignature(map) {
     .join("|");
 }
 
-function detectConditionGuard(condNode) {
-  if (!condNode) return null;
+const ALL_GUARD_CATEGORIES = ["sql_injection", "command_injection", "path_traversal", "code_injection", "xss"];
+
+function isStrongStartsWithPrefixArg(rawArgText) {
+  if (!rawArgText) return false;
+  let inner = rawArgText.trim();
+  const commaIdx = inner.indexOf(",");
+  if (commaIdx !== -1) inner = inner.slice(0, commaIdx).trim();
+  if (!inner) return false;
+  if (/^['"](?:\/|\.{1,2}\/?|(?:https?|file):\/{0,2}|)['"]$/.test(inner)) return false;
+  if (/^['"]/.test(inner)) {
+    const unquoted = inner.replace(/^['"]|['"]$/g, "");
+    if (!unquoted || unquoted === "/" || unquoted === "." || unquoted === "..") return false;
+    return /^(?:\/[^/]+\/|[A-Za-z_][\w.-]*[/\\])/.test(unquoted);
+  }
+  return /^[A-Za-z_$][\w$.()]*(?:\s*\+\s*(?:['"][/\\]['"]|path\.sep))?$/.test(inner);
+}
+
+function detectConditionGuards(condNode) {
+  if (!condNode) return [];
   let inner = condNode;
   while (inner && inner.type === "parenthesized_expression") inner = inner.namedChild(0);
-  if (!inner) return null;
+  if (!inner) return [];
+
+  if (
+    inner.type === "binary_expression" ||
+    inner.type === "boolean_operator" ||
+    inner.type === "logical_expression"
+  ) {
+    const left = inner.childForFieldName("left") || inner.namedChild(0);
+    const right = inner.childForFieldName("right") || (inner.namedChildCount > 1 ? inner.namedChild(inner.namedChildCount - 1) : null);
+    const opNode = inner.childForFieldName("operator");
+    const opText = opNode ? opNode.text.trim() : "";
+    const fullText = inner.text || "";
+    const isAnd = opText === "&&" || opText === "and" || (!opText && /\)\s*(?:&&|and)\s*\(|&&|\band\b/.test(fullText));
+    const isOr = opText === "||" || opText === "or";
+    if (isAnd && left && right) {
+      return [
+        ...detectConditionGuards(left).filter((g) => g.appliesOnTrue),
+        ...detectConditionGuards(right).filter((g) => g.appliesOnTrue),
+      ];
+    }
+    if (isOr && left && right) {
+      return [
+        ...detectConditionGuards(left).filter((g) => !g.appliesOnTrue),
+        ...detectConditionGuards(right).filter((g) => !g.appliesOnTrue),
+      ];
+    }
+  }
 
   const txt = inner.text.replace(/\s+/g, " ").trim();
   let negated = false;
@@ -971,54 +1063,106 @@ function detectConditionGuard(condNode) {
     negated = true;
     expr = expr.slice(1).trim();
     if (expr.startsWith("(") && expr.endsWith(")")) expr = expr.slice(1, -1).trim();
+  } else if (/^not\s+/i.test(expr)) {
+    negated = true;
+    expr = expr.slice(4).trim();
+    if (expr.startsWith("(") && expr.endsWith(")")) expr = expr.slice(1, -1).trim();
   }
 
-  // `typeof x === "number"` / `typeof x !== "number"`
-  let m = expr.match(/^typeof\s+([A-Za-z_$][\w$]*)\s*(===|==|!==|!=)\s*['"](number|boolean)['"]$/);
+  const targetPat = "\\$?[A-Za-z_$][\\w$]*(?:(?:\\.|->)[A-Za-z_$][\\w$]*)*";
+
+  // `typeof x === "number"` / `typeof req.query.id !== "number"`
+  let m = expr.match(new RegExp(`^typeof\\s+(${targetPat})\\s*(===|==|!==|!=)\\s*['"](number|boolean)['"]$`));
   if (m) {
     const isEq = m[2] === "===" || m[2] === "==";
-    return {
-      varName: m[1],
-      neutralizes: ["sql_injection", "command_injection", "path_traversal", "code_injection", "xss"],
+    return [{
+      varName: m[1].split(/\.|->/)[0],
+      targetExpr: m[1],
+      neutralizes: ALL_GUARD_CATEGORIES,
       appliesOnTrue: negated ? !isEq : isEq,
       guardLabel: `typeof ${m[1]} ${m[2]} "${m[3]}"`,
-    };
+    }];
   }
 
-  // `Number.isInteger(x)` / `Number.isFinite(x)`
-  m = expr.match(/^Number\.(isInteger|isFinite)\(\s*([A-Za-z_$][\w$]*)\s*\)$/);
+  // `Number.isInteger(x)` / `Number.isFinite(req.query.id)`
+  m = expr.match(new RegExp(`^Number\\.(isInteger|isFinite)\\(\\s*(${targetPat})\\s*\\)$`));
   if (m) {
-    return {
-      varName: m[2],
-      neutralizes: ["sql_injection", "command_injection", "path_traversal", "code_injection", "xss"],
+    return [{
+      varName: m[2].split(/\.|->/)[0],
+      targetExpr: m[2],
+      neutralizes: ALL_GUARD_CATEGORIES,
       appliesOnTrue: !negated,
       guardLabel: `Number.${m[1]}(${m[2]})`,
-    };
+    }];
   }
 
-  // `fullPath.startsWith(BASE_DIR)` -> path traversal guard
-  m = expr.match(/^([A-Za-z_$][\w$]*)\.startsWith\(/);
+  // Python `isinstance(x, (int, float, bool))` / `isinstance(x, int)`
+  m = expr.match(new RegExp(`^isinstance\\(\\s*(${targetPat})\\s*,\\s*(?:(?:int|float|bool)|\\(\\s*(?:int|float|bool)(?:\\s*,\\s*(?:int|float|bool))*\\s*\\))\\s*\\)$`));
   if (m) {
-    return {
-      varName: m[1],
+    return [{
+      varName: m[1].split(/\.|->/)[0],
+      targetExpr: m[1],
+      neutralizes: ALL_GUARD_CATEGORIES,
+      appliesOnTrue: !negated,
+      guardLabel: `isinstance(${m[1]}, numeric)`,
+    }];
+  }
+
+  // PHP `is_numeric($x)` / `is_int($x)` / `is_integer($x)` / `is_float($x)` / `ctype_digit($x)`
+  m = expr.match(new RegExp(`^(is_numeric|is_int|is_integer|is_float|ctype_digit)\\(\\s*(${targetPat})\\s*\\)$`));
+  if (m) {
+    return [{
+      varName: m[2].split(/\.|->/)[0],
+      targetExpr: m[2],
+      neutralizes: ALL_GUARD_CATEGORIES,
+      appliesOnTrue: !negated,
+      guardLabel: `${m[1]}(${m[2]})`,
+    }];
+  }
+
+  // Kotlin `x is Int` / `x !is Int`
+  m = expr.match(new RegExp(`^(${targetPat})\\s+(is|!is)\\s+(?:Int|Long|Short|Byte|Double|Float|Number|Boolean)$`));
+  if (m) {
+    const isPositive = m[2] === "is";
+    return [{
+      varName: m[1].split(/\.|->/)[0],
+      targetExpr: m[1],
+      neutralizes: ALL_GUARD_CATEGORIES,
+      appliesOnTrue: negated ? !isPositive : isPositive,
+      guardLabel: `${m[1]} ${m[2]} numeric`,
+    }];
+  }
+
+  // `fullPath.startsWith(BASE_DIR)` -> strict path traversal guard
+  m = expr.match(new RegExp(`^(${targetPat})\\.startsWith\\((.+)\\)$`));
+  if (m && isStrongStartsWithPrefixArg(m[2])) {
+    return [{
+      varName: m[1].split(/\.|->/)[0],
+      targetExpr: m[1],
       neutralizes: ["path_traversal"],
       appliesOnTrue: !negated,
       guardLabel: `${m[1]}.startsWith(...)`,
-    };
+    }];
   }
 
   // `ALLOWLIST.includes(x)` / `allowlist.has(x)`
-  m = expr.match(/^[A-Za-z_$][\w$.]*\.(includes|has)\(\s*([A-Za-z_$][\w$]*)\s*\)$/);
+  m = expr.match(new RegExp(`^[A-Za-z_$][\\w$.]*\\.(includes|has)\\(\\s*(${targetPat})\\s*\\)$`));
   if (m) {
-    return {
-      varName: m[2],
-      neutralizes: ["sql_injection", "command_injection", "path_traversal", "code_injection", "xss"],
+    return [{
+      varName: m[2].split(/\.|->/)[0],
+      targetExpr: m[2],
+      neutralizes: ALL_GUARD_CATEGORIES,
       appliesOnTrue: !negated,
       guardLabel: `allowlist.${m[1]}(${m[2]})`,
-    };
+    }];
   }
 
-  return null;
+  return [];
+}
+
+function detectConditionGuard(condNode) {
+  const guards = detectConditionGuards(condNode);
+  return guards.length > 0 ? guards[0] : null;
 }
 
 function blockAlwaysTerminates(blockNode) {
@@ -1177,6 +1321,17 @@ function analyzeFunctionTaint({
     }
   }
 
+  let guardedExpressions = new Map();
+  const cleanStringVars = new Map();
+
+  function cloneGuardedMap(map) {
+    const copy = new Map();
+    for (const [k, v] of map.entries()) {
+      copy.set(k, { ...v, neutralizes: new Set(v.neutralizes) });
+    }
+    return copy;
+  }
+
   function recordSource(src) {
     const key = `${src.location.byteOffsetStart}:${src.location.byteOffsetEnd}`;
     if (!seenSourceOffsets.has(key)) {
@@ -1262,6 +1417,8 @@ function analyzeFunctionTaint({
               paramName: pName,
               sanitizedFor: new Set(),
               isUnresolvedSanitization: false,
+              hasDirectParamFlow: true,
+              viaCallSiteKeys: [],
               steps: [],
             },
           ],
@@ -1280,16 +1437,35 @@ function analyzeFunctionTaint({
               paramName: pName,
               sanitizedFor: new Set(),
               isUnresolvedSanitization: false,
+              hasDirectParamFlow: true,
+              viaCallSiteKeys: [],
               steps: [],
             },
           ],
         });
   }
 
-  function applyGuardSanitization(varName, neutralizesCategories, label, locNode) {
-    const rootKey = resolveVarKey(varName);
+  function applyGuardSanitization(targetExpr, neutralizesCategories, label, locNode) {
+    if (!targetExpr) return;
+    const normExpr = String(targetExpr).replace(/\s+/g, "");
+    if (normExpr) {
+      const existing = guardedExpressions.get(normExpr);
+      const nextSet = existing ? new Set(existing.neutralizes) : new Set();
+      for (const cat of neutralizesCategories) nextSet.add(cat);
+      guardedExpressions.set(normExpr, {
+        neutralizes: nextSet,
+        guardLabel: label,
+        line: locNode ? locNode.startPosition.row + 1 : 1,
+      });
+    }
+
+    const parts = String(targetExpr).split(/\.|->/);
+    const rootVar = parts[0];
+    const fieldRest = parts.length > 1 ? parts.slice(1).join(".") : null;
+    const rootKey = resolveVarKey(rootVar);
+    const matchKey = fieldRest ? `${rootKey}.${fieldRest}` : rootKey;
     for (const [k, st] of taintMap.entries()) {
-      if (k === rootKey || k.startsWith(`${rootKey}.`)) {
+      if (k === matchKey || k.startsWith(`${matchKey}.`)) {
         for (const cat of neutralizesCategories) {
           st.sanitizedFor.add(cat);
           for (const pd of st.paramDeps || []) pd.sanitizedFor.add(cat);
@@ -1409,10 +1585,16 @@ function analyzeFunctionTaint({
     const directSource = identifySource(exprNode, grammarId, { registry, activeFrameworks });
     if (directSource) {
       recordSource(directSource);
+      const normKey = String(exprNode.text || "").replace(/\s+/g, "");
+      const guarded = normKey ? guardedExpressions.get(normKey) : null;
+      const sanSet = guarded ? new Set(guarded.neutralizes) : new Set();
+      const extraSteps = guarded
+        ? [{ type: "sanitizer_applied", sanitizer: guarded.guardLabel, neutralizes: Array.from(sanSet), line: guarded.line }]
+        : [];
       return {
         isTainted: true,
         source: directSource,
-        sanitizedFor: new Set(),
+        sanitizedFor: sanSet,
         isUnresolvedSanitization: false,
         usedTaintedVars: [],
         pathSteps: [
@@ -1422,6 +1604,7 @@ function analyzeFunctionTaint({
             line: directSource.line,
             location: directSource.location,
           },
+          ...extraSteps,
         ],
         paramDeps: [],
       };
@@ -1430,21 +1613,34 @@ function analyzeFunctionTaint({
     // 3. Member Expressions: check field-sensitive entry BEFORE falling back to whole-object/framework root
     if (MEMBER_NODE_TYPES.has(exprNode.type)) {
       const mPath = extractMemberTargetPath(exprNode);
+      const normKey = String(exprNode.text || "").replace(/\s+/g, "");
+      const guarded = normKey ? guardedExpressions.get(normKey) : null;
+      const applyGuardedOverlay = (resObj) => {
+        if (!guarded || !resObj || !resObj.isTainted) return resObj;
+        const sSet = new Set(resObj.sanitizedFor);
+        for (const cat of guarded.neutralizes) sSet.add(cat);
+        return {
+          ...resObj,
+          sanitizedFor: sSet,
+          isUnresolvedSanitization: false,
+        };
+      };
       if (mPath) {
         const rootKey = resolveVarKey(mPath.rootName);
         if (mPath.fieldPath) {
           const fieldKey = `${rootKey}.${mPath.fieldPath}`;
           if (taintMap.has(fieldKey)) {
             const ft = taintMap.get(fieldKey);
-            return {
+            return applyGuardedOverlay({
               isTainted: Boolean(ft.source),
               source: ft.source,
               sanitizedFor: new Set(ft.sanitizedFor),
+              confirmedExceptFor: ft.confirmedExceptFor instanceof Set ? new Set(ft.confirmedExceptFor) : null,
               isUnresolvedSanitization: ft.isUnresolvedSanitization,
               usedTaintedVars: [`${mPath.rootName}.${mPath.fieldPath}`],
               pathSteps: [...ft.propagationPath],
               paramDeps: (ft.paramDeps || []).map((p) => ({ ...p, sanitizedFor: new Set(p.sanitizedFor), steps: [...p.steps] })),
-            };
+            });
           }
           // Check if the object has explicit field tracking (e.g. `obj.clean` is unset while `obj.dirty` IS tracked!)
           if (countFieldsForRoot(rootKey) > 0 && !(taintMap.get(rootKey)?.source)) {
@@ -1459,7 +1655,7 @@ function analyzeFunctionTaint({
         exprNode.childForFieldName("operand") ||
         exprNode.childForFieldName("argument") ||
         exprNode.namedChild(0);
-      return evaluateExpression(obj);
+      return applyGuardedOverlay(evaluateExpression(obj));
     }
 
     // 4. Unrecognized Call Wrapper THIRD
@@ -1471,13 +1667,14 @@ function analyzeFunctionTaint({
         for (const arg of callInfo.args) subResults.push(evaluateExpression(arg));
       }
       const combined = combineTaintResults(subResults, null, null);
+      const callSiteKey = `${relativePath}#${functionName}#L${exprNode.startPosition.row + 1}#C${exprNode.startPosition.column}#${exprNode.startIndex}`;
       const wrappedParams = (combined.paramDeps || []).map((pd) => ({
         ...pd,
+        hasDirectParamFlow: false,
+        viaCallSiteKeys: [...new Set([...(Array.isArray(pd.viaCallSiteKeys) ? pd.viaCallSiteKeys : []), callSiteKey])],
         isUnresolvedSanitization: pd.sanitizedFor.size === 0 ? true : pd.isUnresolvedSanitization,
         steps: [...(pd.steps || []), { type: "unrecognized_call", expression: exprNode.text.slice(0, 120), line: exprNode.startPosition.row + 1 }].slice(-MAX_PATH_STEPS),
       }));
-
-      const callSiteKey = `${relativePath}#${functionName}#L${exprNode.startPosition.row + 1}#C${exprNode.startPosition.column}#${exprNode.startIndex}`;
       const directCallDep = callInfo && callInfo.calleeName
         ? [{
             callSiteKey,
@@ -1537,6 +1734,7 @@ function analyzeFunctionTaint({
           isTainted: Boolean(parentTaint.source),
           source: parentTaint.source,
           sanitizedFor: new Set(parentTaint.sanitizedFor),
+          confirmedExceptFor: parentTaint.confirmedExceptFor instanceof Set ? new Set(parentTaint.confirmedExceptFor) : null,
           isUnresolvedSanitization: parentTaint.isUnresolvedSanitization,
           usedTaintedVars: parentTaint.source ? [exprNode.text] : [],
           pathSteps: [...parentTaint.propagationPath],
@@ -1576,7 +1774,7 @@ function analyzeFunctionTaint({
       const child = exprNode.namedChild(i);
       if (NESTED_FUNCTION_TYPES.has(child.type)) continue;
       const res = evaluateExpression(child);
-      if (res.isTainted || (res.paramDeps && res.paramDeps.length > 0)) {
+      if (res.isTainted || (res.paramDeps && res.paramDeps.length > 0) || (res.callDeps && res.callDeps.length > 0)) {
         childResults.push(res);
       }
     }
@@ -1587,7 +1785,8 @@ function analyzeFunctionTaint({
       exprNode.type === "parenthesized_expression" ||
       exprNode.type === "template_substitution" ||
       exprNode.type === "interpolation" ||
-      exprNode.type === "equals_value_clause";
+      exprNode.type === "equals_value_clause" ||
+      exprNode.type === "try_expression";
 
     return combineTaintResults(
       childResults,
@@ -1617,6 +1816,7 @@ function analyzeFunctionTaint({
         variable: varName,
         source: evalRes.source || null,
         sanitizedFor: new Set(evalRes.sanitizedFor),
+        confirmedExceptFor: evalRes.confirmedExceptFor instanceof Set ? new Set(evalRes.confirmedExceptFor) : null,
         isUnresolvedSanitization: Boolean(evalRes.isUnresolvedSanitization),
         propagationPath: evalRes.isTainted
           ? [
@@ -1681,10 +1881,17 @@ function analyzeFunctionTaint({
 
     let status = statusOverride || "confirmed";
     let severity = sink.severity;
+    const confirmedOnCategory = Boolean(
+      !isSanitized &&
+      activeTaint.confirmedExceptFor instanceof Set &&
+      !activeTaint.confirmedExceptFor.has(sink.category) &&
+      statusOverride !== "potential" &&
+      sink.confidence !== "potential"
+    );
     if (isSanitized) {
       status = "sanitized";
       severity = "info";
-    } else if (activeTaint.isUnresolvedSanitization || sink.confidence === "potential" || status === "potential") {
+    } else if (!confirmedOnCategory && (activeTaint.isUnresolvedSanitization || sink.confidence === "potential" || status === "potential")) {
       status = "potential";
       if (severity === "critical" || severity === "high") severity = "medium";
     }
@@ -1827,6 +2034,8 @@ function analyzeFunctionTaint({
             paramIndex: p.paramIndex,
             sanitizedFor: Array.from(p.sanitizedFor),
             isUnresolvedSanitization: Boolean(p.isUnresolvedSanitization),
+            hasDirectParamFlow: Boolean(p.hasDirectParamFlow),
+            viaCallSiteKeys: Array.isArray(p.viaCallSiteKeys) ? [...p.viaCallSiteKeys] : [],
             steps: p.steps.slice(-MAX_PATH_STEPS),
           })),
           callDeps: (res.callDeps || []).map((c) => ({
@@ -1846,6 +2055,8 @@ function analyzeFunctionTaint({
             paramIndex: p.paramIndex,
             sanitizedFor: Array.from(p.sanitizedFor),
             isUnresolvedSanitization: Boolean(p.isUnresolvedSanitization),
+            hasDirectParamFlow: Boolean(p.hasDirectParamFlow),
+            viaCallSiteKeys: Array.isArray(p.viaCallSiteKeys) ? [...p.viaCallSiteKeys] : [],
             steps: p.steps.slice(-MAX_PATH_STEPS),
           })),
           callDeps: (res.callDeps || []).map((c) => ({
@@ -1984,14 +2195,61 @@ function analyzeFunctionTaint({
 
       const combinedArgsEval = combineTaintResults(argEvaluations, null, null);
 
-      // Parameterized SQL check (query arg 0 clean literal, params arg 1 carries taint/param)
+      const extractStaticSqlText = (expr) => {
+        if (!expr) return null;
+        let cur = expr;
+        while (cur && (cur.type === "parenthesized_expression" || cur.type === "equals_value_clause")) {
+          cur = cur.namedChild(0);
+        }
+        if (!cur) return null;
+        if (
+          cur.type === "string" ||
+          cur.type === "string_literal" ||
+          cur.type === "interpreted_string_literal" ||
+          cur.type === "raw_string_literal" ||
+          cur.type === "line_string_literal" ||
+          cur.type === "multi_line_string_literal" ||
+          cur.type === "template_string"
+        ) {
+          if (hasInterpolationChildren(cur)) return null;
+          return cur.text.replace(/^["'`]|["'`]$/g, "");
+        }
+        if (cur.type === "binary_expression" && cur.text.includes("+")) {
+          const left = cur.childForFieldName("left") || cur.namedChild(0);
+          const right = cur.childForFieldName("right") || cur.namedChild(1);
+          const lStr = extractStaticSqlText(left);
+          const rStr = extractStaticSqlText(right);
+          if (lStr !== null && rStr !== null) return lStr + rStr;
+        }
+        return null;
+      };
+
+      const hasSqlPlaceholder = (sqlText) => {
+        if (!sqlText) return false;
+        if (/\?|\$\d+|:\w+|@\w+/.test(sqlText)) return true;
+        if (lang === "python" && /%(?:\([^)]+\))?s/.test(sqlText)) return true;
+        return false;
+      };
+
+      // Parameterized SQL check (clean query arg with real placeholder + params args after queryIdx carry taint/param)
       let isParameterizedSafe = false;
       let paramsEval = null;
-      if (sink.category === "sql_injection" && sink.supportsParameterization && !combinedArgsEval.isTainted) {
-        const paramsArg = sink.args.length > 1 ? sink.args[1] : null;
-        if (paramsArg) {
-          paramsEval = evaluateExpression(paramsArg);
-          if (paramsEval.isTainted) isParameterizedSafe = true;
+      const queryIdx = Number.isInteger(indices[0]) ? indices[0] : 0;
+      if (
+        sink.category === "sql_injection" &&
+        sink.supportsParameterization &&
+        !combinedArgsEval.isTainted &&
+        sink.args.length > queryIdx + 1
+      ) {
+        const queryArg = sink.args[queryIdx];
+        let queryText = extractStaticSqlText(queryArg);
+        if (queryText === null && queryArg && VAR_IDENTIFIER_TYPES.has(queryArg.type)) {
+          queryText = cleanStringVars.get(resolveVarKey(queryArg.text)) || null;
+        }
+        if (hasSqlPlaceholder(queryText)) {
+          const trailingEvals = sink.args.slice(queryIdx + 1).map((a) => evaluateExpression(a));
+          paramsEval = combineTaintResults(trailingEvals, null, null);
+          if (paramsEval && paramsEval.isTainted) isParameterizedSafe = true;
         }
       }
 
@@ -2217,52 +2475,91 @@ function analyzeFunctionTaint({
     const evalRes = evaluateExpression(rhsNode);
     for (const varName of names) {
       const targetKey = isDeclaration ? bindDeclarationKey(varName, isVarHoisted) : resolveVarKey(varName);
+      if (names.length === 1 && !evalRes.isTainted) {
+        let cur = rhsNode;
+        while (cur && (cur.type === "parenthesized_expression" || cur.type === "equals_value_clause")) cur = cur.namedChild(0);
+        if (
+          cur &&
+          (cur.type === "string" || cur.type === "string_literal" || cur.type === "interpreted_string_literal" || cur.type === "raw_string_literal" || cur.type === "template_string") &&
+          !hasInterpolationChildren(cur)
+        ) {
+          cleanStringVars.set(targetKey, cur.text.replace(/^["'`]|["'`]$/g, ""));
+        } else {
+          cleanStringVars.delete(targetKey);
+        }
+      } else {
+        cleanStringVars.delete(targetKey);
+      }
       recordBinding(varName, targetKey, evalRes, stepType, lhsNode);
     }
   }
 
   function walkIfChain(node, emitSinks) {
     const preState = cloneTaintMap(taintMap);
+    const preGuards = cloneGuardedMap(guardedExpressions);
     const branchOutputs = [];
     let hasTerminalElse = false;
+    const negativeGuards = [];
+
+    const applyGuardList = (guardsList, locNode) => {
+      for (const g of guardsList) {
+        applyGuardSanitization(g.targetExpr || g.varName, g.neutralizes, g.guardLabel, locNode);
+      }
+    };
 
     const cond = node.childForFieldName("condition") || node.namedChild(0);
     if (cond) scanSinksInExpr(cond, emitSinks);
 
-    const guard = detectConditionGuard(cond);
+    const guards = detectConditionGuards(cond);
     let consequenceTerminates = false;
 
     const consequence = node.childForFieldName("consequence") || node.childForFieldName("body");
     if (consequence) {
       taintMap = cloneTaintMap(preState);
-      if (guard && guard.appliesOnTrue) {
-        applyGuardSanitization(guard.varName, guard.neutralizes, guard.guardLabel, cond);
-      }
+      guardedExpressions = cloneGuardedMap(preGuards);
+      applyGuardList(guards.filter((g) => g.appliesOnTrue), cond);
       walk(consequence, emitSinks);
       consequenceTerminates = blockAlwaysTerminates(consequence);
-      branchOutputs.push(cloneTaintMap(taintMap));
+      if (!consequenceTerminates) {
+        branchOutputs.push(cloneTaintMap(taintMap));
+      }
     } else if (node.namedChildCount > 1) {
       for (let i = 0; i < node.namedChildCount; i++) {
         const ch = node.namedChild(i);
         if (ch !== cond && ch.type !== "elif_clause" && ch.type !== "else_if_clause" && ch.type !== "else_clause") {
           taintMap = cloneTaintMap(preState);
-          if (guard && guard.appliesOnTrue) {
-            applyGuardSanitization(guard.varName, guard.neutralizes, guard.guardLabel, cond);
-          }
+          guardedExpressions = cloneGuardedMap(preGuards);
+          applyGuardList(guards.filter((g) => g.appliesOnTrue), cond);
           walk(ch, emitSinks);
           consequenceTerminates = blockAlwaysTerminates(ch);
-          branchOutputs.push(cloneTaintMap(taintMap));
+          if (!consequenceTerminates) {
+            branchOutputs.push(cloneTaintMap(taintMap));
+          }
           break;
         }
       }
     }
 
+    for (const g of guards) {
+      if (!g.appliesOnTrue) negativeGuards.push({ guard: g, locNode: cond });
+    }
+
+    const applyNegativeGuards = () => {
+      for (const entry of negativeGuards) {
+        applyGuardSanitization(
+          entry.guard.targetExpr || entry.guard.varName,
+          entry.guard.neutralizes,
+          entry.guard.guardLabel,
+          entry.locNode
+        );
+      }
+    };
+
     const alternative = node.childForFieldName("alternative");
     if (alternative) {
       taintMap = cloneTaintMap(preState);
-      if (guard && !guard.appliesOnTrue) {
-        applyGuardSanitization(guard.varName, guard.neutralizes, guard.guardLabel, cond);
-      }
+      guardedExpressions = cloneGuardedMap(preGuards);
+      applyNegativeGuards();
       if (alternative.type === "else_clause") {
         let innerIf = null;
         for (let i = 0; i < alternative.namedChildCount; i++) {
@@ -2273,66 +2570,79 @@ function analyzeFunctionTaint({
           }
         }
         if (innerIf) {
-          walkIfChain(innerIf, emitSinks);
+          const innerAllTerminated = walkIfChain(innerIf, emitSinks);
           hasTerminalElse = true;
-          branchOutputs.push(cloneTaintMap(taintMap));
+          if (!innerAllTerminated) branchOutputs.push(cloneTaintMap(taintMap));
         } else {
           hasTerminalElse = true;
           walk(alternative, emitSinks);
-          branchOutputs.push(cloneTaintMap(taintMap));
+          if (!blockAlwaysTerminates(alternative)) {
+            branchOutputs.push(cloneTaintMap(taintMap));
+          }
         }
       } else if (alternative.type === "if_statement" || alternative.type === "if_expression") {
-        walkIfChain(alternative, emitSinks);
+        const innerAllTerminated = walkIfChain(alternative, emitSinks);
         hasTerminalElse = true;
-        branchOutputs.push(cloneTaintMap(taintMap));
+        if (!innerAllTerminated) branchOutputs.push(cloneTaintMap(taintMap));
       } else {
         hasTerminalElse = true;
         walk(alternative, emitSinks);
-        branchOutputs.push(cloneTaintMap(taintMap));
+        if (!blockAlwaysTerminates(alternative)) {
+          branchOutputs.push(cloneTaintMap(taintMap));
+        }
       }
     } else {
       for (let i = 0; i < node.namedChildCount; i++) {
         const ch = node.namedChild(i);
         if (ch.type === "elif_clause" || ch.type === "else_if_clause") {
           const elifCond = ch.childForFieldName("condition") || ch.namedChild(0);
-          if (elifCond) {
-            taintMap = cloneTaintMap(preState);
-            scanSinksInExpr(elifCond, emitSinks);
-          }
+          const elifGuards = detectConditionGuards(elifCond);
           taintMap = cloneTaintMap(preState);
+          guardedExpressions = cloneGuardedMap(preGuards);
+          applyNegativeGuards();
+          if (elifCond) scanSinksInExpr(elifCond, emitSinks);
+          applyGuardList(elifGuards.filter((g) => g.appliesOnTrue), elifCond);
+          let elifTerminates = false;
           for (let j = 0; j < ch.namedChildCount; j++) {
             const sub = ch.namedChild(j);
-            if (sub !== elifCond) walk(sub, emitSinks);
+            if (sub !== elifCond) {
+              walk(sub, emitSinks);
+              if (blockAlwaysTerminates(sub)) elifTerminates = true;
+            }
           }
-          branchOutputs.push(cloneTaintMap(taintMap));
+          if (!elifTerminates) {
+            branchOutputs.push(cloneTaintMap(taintMap));
+          }
+          for (const g of elifGuards) {
+            if (!g.appliesOnTrue) negativeGuards.push({ guard: g, locNode: elifCond });
+          }
         } else if (ch.type === "else_clause") {
           hasTerminalElse = true;
           taintMap = cloneTaintMap(preState);
+          guardedExpressions = cloneGuardedMap(preGuards);
+          applyNegativeGuards();
           walk(ch, emitSinks);
-          branchOutputs.push(cloneTaintMap(taintMap));
+          if (!blockAlwaysTerminates(ch)) {
+            branchOutputs.push(cloneTaintMap(taintMap));
+          }
         }
       }
     }
 
     if (!hasTerminalElse) {
-      const falseContinuation = cloneTaintMap(preState);
-      if (guard && !guard.appliesOnTrue) {
-        // Early-return negative guard: `if (!path.startsWith(...)) return;` sanitizes continuation!
-        taintMap = falseContinuation;
-        applyGuardSanitization(guard.varName, guard.neutralizes, guard.guardLabel, cond);
-        if (consequenceTerminates) {
-          taintMap = cloneTaintMap(taintMap);
-          return;
-        }
-        branchOutputs.push(cloneTaintMap(taintMap));
-      } else if (!consequenceTerminates) {
-        branchOutputs.push(falseContinuation);
-      } else {
-        branchOutputs.push(falseContinuation);
+      taintMap = cloneTaintMap(preState);
+      guardedExpressions = cloneGuardedMap(preGuards);
+      applyNegativeGuards();
+      branchOutputs.push(cloneTaintMap(taintMap));
+      if (!consequenceTerminates || negativeGuards.length === 0) {
+        guardedExpressions = preGuards;
       }
+    } else {
+      guardedExpressions = preGuards;
     }
 
-    taintMap = mergeTaintMaps(branchOutputs);
+    taintMap = branchOutputs.length > 0 ? mergeTaintMaps(branchOutputs) : cloneTaintMap(preState);
+    return hasTerminalElse && branchOutputs.length === 0;
   }
 
   function walkSwitch(node, emitSinks) {
@@ -2664,6 +2974,8 @@ function analyzeFunctionTaint({
                 paramName: pd.paramName,
                 sanitizedFor: Array.from(pd.sanitizedFor),
                 isUnresolvedSanitization: Boolean(pd.isUnresolvedSanitization),
+                hasDirectParamFlow: Boolean(pd.hasDirectParamFlow),
+                viaCallSiteKeys: Array.isArray(pd.viaCallSiteKeys) ? [...pd.viaCallSiteKeys] : [],
                 steps: (pd.steps || []).slice(-MAX_PATH_STEPS),
               });
             }
@@ -2710,6 +3022,8 @@ function analyzeFunctionTaint({
         paramName: pd.paramName,
         sanitizedFor: Array.from(pd.sanitizedFor),
         isUnresolvedSanitization: Boolean(pd.isUnresolvedSanitization),
+        hasDirectParamFlow: Boolean(pd.hasDirectParamFlow),
+        viaCallSiteKeys: Array.isArray(pd.viaCallSiteKeys) ? [...pd.viaCallSiteKeys] : [],
         steps: (pd.steps || []).slice(-MAX_PATH_STEPS),
       });
     }

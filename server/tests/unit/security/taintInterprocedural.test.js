@@ -149,6 +149,29 @@ function handle(repo, req, db) {
     assert.strictEqual(confirmed.length, 0, "Unresolved/ambiguous dynamic dispatch must never produce confirmed false positives");
   });
 
+  await runAsyncTest("2-hop sanitizer wrapper chain preserves sanitized return status without potential downgrade", async () => {
+    const hopEnv = await analyzeSnippet(
+      `
+function innerSanitize(raw) {
+  return parseInt(raw, 10);
+}
+function outerWrap(raw) {
+  return innerSanitize(raw);
+}
+export function handle(req, db) {
+  const id = outerWrap(req.query.id);
+  db.query("SELECT * FROM users WHERE id = " + id);
+}`,
+      { originalName: "two_hop.js", filename: "two_hop.js", relativePath: "src/two_hop.js" }
+    );
+
+    const repo = buildRepositoryIndex({ files: [hopEnv] });
+    const active = repo.taintAnalysis.findings.filter((f) => f.status !== "sanitized");
+    const sanitized = repo.taintAnalysis.findings.filter((f) => f.status === "sanitized");
+    assert.strictEqual(active.length, 0, `2-hop sanitizer must not stay potential/confirmed, got ${JSON.stringify(active)}`);
+    assert.strictEqual(sanitized.length, 1, "Expected 2-hop sanitizer to resolve flow to sanitized");
+  });
+
   finish();
 }
 

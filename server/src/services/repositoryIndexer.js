@@ -495,6 +495,7 @@ function buildRepositoryIndex({
     files: fileEntries,
     resolvedGraph,
     callGraph,
+    ecosystem,
   });
 
   // Step 14: Change Impact Analysis
@@ -504,7 +505,7 @@ function buildRepositoryIndex({
       analyzeChangeImpact({
         changes,
         repositoryIndex: {
-          inventory: { totalFiles: fileEntries.length },
+          inventory: { totalFiles: fileEntries.length, codeFiles: categoryCounts.code || 0 },
           dependencies: { resolvedGraph },
           callGraph,
           architecture,

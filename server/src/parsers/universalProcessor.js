@@ -74,6 +74,37 @@ function extractRequireSymbolBindings(lhsNode) {
 }
 
 /**
+ * Extracts a string literal value ONLY from static non-interpolated string or template nodes.
+ * Returns null for identifiers, member calls, binary concatenations, or interpolated templates.
+ */
+function extractStaticStringLiteral(argNode) {
+  if (!argNode) return null;
+  if (argNode.type === "string") {
+    return stripQuotes(argNode.text);
+  }
+  if (argNode.type === "template_string") {
+    for (let i = 0; i < argNode.namedChildCount; i++) {
+      if (argNode.namedChild(i).type === "template_substitution") {
+        return null;
+      }
+    }
+    return stripQuotes(argNode.text);
+  }
+  return null;
+}
+
+/**
+ * Unwraps await and parenthesized wrappers around an expression node.
+ */
+function unwrapAwaitAndParens(node) {
+  let cur = node;
+  while (cur && (cur.type === "await_expression" || cur.type === "parenthesized_expression")) {
+    cur = cur.childForFieldName("argument") || cur.namedChild(0) || null;
+  }
+  return cur;
+}
+
+/**
  * Parses a Rust `use_declaration` tree into grouped { source, importedSymbols, symbolBindings } specs.
  */
 function extractRustUseSpecs(treeNode, prefix = "") {
@@ -186,6 +217,7 @@ function extractJsDefaultExportName(exportNode) {
   if (
     target.type === "class_declaration" ||
     target.type === "function_declaration" ||
+    target.type === "generator_function_declaration" ||
     target.type === "interface_declaration" ||
     target.type === "abstract_class_declaration"
   ) {
@@ -193,6 +225,82 @@ function extractJsDefaultExportName(exportNode) {
     return nameNode ? nameNode.text : "default";
   }
   return "default";
+}
+
+/**
+ * Normalizes a parameter type string for lightweight overload disambiguation.
+ */
+function normalizeOverloadTypeText(typeNode) {
+  if (!typeNode) return null;
+  let t = String(typeNode.text || "").trim();
+  t = t.replace(/\b(?:const|final|volatile|static|unsigned|signed|struct|class)\b/g, " ").replace(/[&*\s]+/g, " ").trim();
+  const ltIdx = t.indexOf("<");
+  if (ltIdx > 0) t = t.slice(0, ltIdx).trim();
+  if (!t) return null;
+  const parts = t.split(/[.::]+/).filter(Boolean);
+  return parts[parts.length - 1] || t;
+}
+
+/**
+ * Extracts compact parameter signature metadata (arity bounds + parameter types)
+ * for overload-capable languages (Java, C#, C, C++).
+ */
+function extractOverloadSignature(paramsNode, lang) {
+  if (!paramsNode) return null;
+  if (lang !== "java" && lang !== "c_sharp" && lang !== "c" && lang !== "cpp") return null;
+
+  const paramTypes = [];
+  let minParamCount = 0;
+  let paramCount = 0;
+  let isVariadic = false;
+
+  for (let i = 0; i < paramsNode.namedChildCount; i++) {
+    const p = paramsNode.namedChild(i);
+    if (!p) continue;
+    const pType = p.type;
+    if (pType === "variadic_parameter" || pType === "variadic_parameter_declaration" || p.text === "...") {
+      isVariadic = true;
+      continue;
+    }
+    if ((lang === "c" || lang === "cpp") && pType === "parameter_declaration" && p.text.trim() === "void") {
+      continue;
+    }
+    if (pType === "spread_parameter") {
+      isVariadic = true;
+      paramCount++;
+      paramTypes.push(normalizeOverloadTypeText(p.namedChild(0)));
+      continue;
+    }
+    if (lang === "c_sharp" && p.text.trim().startsWith("params ")) {
+      isVariadic = true;
+    }
+    paramCount++;
+    const hasDefault =
+      pType === "optional_parameter_declaration" ||
+      Boolean(p.childForFieldName("default_value")) ||
+      Array.from({ length: p.namedChildCount }, (_, idx) => p.namedChild(idx).type).includes("equals_value_clause");
+    if (!hasDefault && !isVariadic) {
+      minParamCount++;
+    }
+    let typeNode = p.childForFieldName("type");
+    if (!typeNode && lang === "c_sharp") {
+      for (let j = 0; j < p.namedChildCount; j++) {
+        const ch = p.namedChild(j);
+        if (ch.type !== "identifier" && ch.type !== "modifier" && ch.type !== "attribute_list" && ch.type !== "equals_value_clause") {
+          typeNode = ch;
+          break;
+        }
+      }
+    }
+    paramTypes.push(normalizeOverloadTypeText(typeNode));
+  }
+
+  return {
+    paramCount,
+    minParamCount,
+    isVariadic,
+    paramTypes,
+  };
 }
 
 /**
@@ -227,6 +335,129 @@ function extractFunctionBodyNode(node, lang) {
   return findChildByTypes(node, ["statement_block", "block", "compound_statement", "function_body"]);
 }
 
+function stripTypeArgsAndQualifier(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  let cleaned = raw.trim();
+  const ltIdx = cleaned.indexOf("<");
+  if (ltIdx > 0) cleaned = cleaned.slice(0, ltIdx).trim();
+  const parenIdx = cleaned.indexOf("(");
+  if (parenIdx > 0) cleaned = cleaned.slice(0, parenIdx).trim();
+  if (!cleaned) return null;
+  const parts = cleaned.split(/[.\\::]+/).filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+/**
+ * Extracts immediate base class name for classical OO inheritance across supported languages.
+ * Go and Rust do not use classical inheritance and always return null here.
+ */
+function extractBaseClassName(node, lang) {
+  if (!node) return null;
+
+  if (lang === "javascript" || lang === "typescript" || lang === "tsx") {
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const c = node.namedChild(i);
+      if (c.type === "class_heritage") {
+        for (let j = 0; j < c.namedChildCount; j++) {
+          const ch = c.namedChild(j);
+          if (ch.type === "extends_clause") {
+            const target = ch.namedChild(0);
+            if (target) return stripTypeArgsAndQualifier(target.text);
+          } else if (
+            ch.type === "identifier" ||
+            ch.type === "type_identifier" ||
+            ch.type === "member_expression" ||
+            ch.type === "generic_type"
+          ) {
+            return stripTypeArgsAndQualifier(ch.text);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (lang === "python") {
+    const argsNode = findChildByTypes(node, ["argument_list"]);
+    if (!argsNode) return null;
+    for (let i = 0; i < argsNode.namedChildCount; i++) {
+      const ch = argsNode.namedChild(i);
+      if (ch.type !== "keyword_argument") {
+        return stripTypeArgsAndQualifier(ch.text);
+      }
+    }
+    return null;
+  }
+
+  if (lang === "java") {
+    const superNode = findChildByTypes(node, ["superclass"]);
+    if (superNode) {
+      const t = superNode.namedChild(0) || superNode;
+      return stripTypeArgsAndQualifier(t.text);
+    }
+    return null;
+  }
+
+  if (lang === "c_sharp") {
+    const baseList = findChildByTypes(node, ["base_list"]);
+    if (baseList && baseList.namedChildCount > 0) {
+      return stripTypeArgsAndQualifier(baseList.namedChild(0).text);
+    }
+    return null;
+  }
+
+  if (lang === "kotlin") {
+    const specs = [];
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const ch = node.namedChild(i);
+      if (ch.type === "delegation_specifier") specs.push(ch);
+    }
+    for (const sp of specs) {
+      const ctorInv = findChildByTypes(sp, ["constructor_invocation"]);
+      if (ctorInv && ctorInv.namedChild(0)) {
+        return stripTypeArgsAndQualifier(ctorInv.namedChild(0).text);
+      }
+    }
+    if (specs.length > 0 && specs[0].namedChild(0)) {
+      return stripTypeArgsAndQualifier(specs[0].namedChild(0).text);
+    }
+    return null;
+  }
+
+  if (lang === "php") {
+    const baseClause = findChildByTypes(node, ["base_clause"]);
+    if (baseClause && baseClause.namedChildCount > 0) {
+      return stripTypeArgsAndQualifier(baseClause.namedChild(0).text);
+    }
+    return null;
+  }
+
+  if (lang === "swift") {
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const ch = node.namedChild(i);
+      if (ch.type === "inheritance_specifier" && ch.namedChildCount > 0) {
+        return stripTypeArgsAndQualifier(ch.namedChild(0).text);
+      }
+    }
+    return null;
+  }
+
+  if (lang === "cpp" || lang === "c") {
+    const baseClause = findChildByTypes(node, ["base_class_clause"]);
+    if (baseClause) {
+      for (let i = 0; i < baseClause.namedChildCount; i++) {
+        const ch = baseClause.namedChild(i);
+        if (ch.type !== "access_specifier" && ch.type !== "virtual") {
+          return stripTypeArgsAndQualifier(ch.text);
+        }
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
 /**
  * Extracts class/struct/interface/impl scope name if `node` introduces one.
  */
@@ -247,6 +478,7 @@ function extractClassScopeInfo(node, lang) {
   if (
     type === "class_declaration" ||
     type === "class" ||
+    type === "abstract_class_declaration" ||
     type === "class_definition" ||
     type === "class_specifier" ||
     type === "struct_specifier" ||
@@ -264,7 +496,9 @@ function extractClassScopeInfo(node, lang) {
     const kind = type.includes("interface") || type.includes("protocol")
       ? "interface"
       : (type.includes("struct") ? "struct" : "class");
-    return { className, kind, extendsName: null, registerClass: true };
+    const extendsName =
+      kind === "class" || kind === "struct" ? extractBaseClassName(node, lang) : null;
+    return { className, kind, extendsName, registerClass: true };
   }
 
   return null;
@@ -323,9 +557,13 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
       };
     }
 
-    if (type === "function_declaration") {
+    if (type === "function_declaration" || type === "generator_function_declaration") {
       const nameNode = node.childForFieldName("name") || node.namedChild(0);
-      const name = nameNode ? nameNode.text : "anonymous";
+      const isDefaultExportFn =
+        node.parent &&
+        node.parent.type === "export_statement" &&
+        node.parent.text.startsWith("export default");
+      const name = nameNode ? nameNode.text : (isDefaultExportFn ? "default" : "anonymous");
       const isAsync = node.text.startsWith("async");
       return {
         name,
@@ -345,7 +583,13 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
     if (type === "variable_declarator") {
       const nameNode = node.childForFieldName("name") || node.namedChild(0);
       const valNode = node.childForFieldName("value") || node.namedChild(node.namedChildCount - 1);
-      if (nameNode && valNode && (valNode.type === "arrow_function" || valNode.type === "function_expression")) {
+      if (
+        nameNode &&
+        valNode &&
+        (valNode.type === "arrow_function" ||
+          valNode.type === "function_expression" ||
+          valNode.type === "generator_function")
+      ) {
         const name = nameNode.text;
         const isAsync = valNode.text.startsWith("async");
         return {
@@ -373,7 +617,9 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
         leftNode &&
         leftNode.type === "member_expression" &&
         valNode &&
-        (valNode.type === "arrow_function" || valNode.type === "function_expression")
+        (valNode.type === "arrow_function" ||
+          valNode.type === "function_expression" ||
+          valNode.type === "generator_function")
       ) {
         const objNode = leftNode.childForFieldName("object") || leftNode.namedChild(0);
         const propNode = leftNode.childForFieldName("property") || leftNode.namedChild(1);
@@ -400,7 +646,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
 
     // Inline callbacks / standalone arrow & function expressions (skip if already handled by variable_declarator or exports assignment)
     if (
-      (type === "arrow_function" || type === "function_expression") &&
+      (type === "arrow_function" || type === "function_expression" || type === "generator_function") &&
       (!node.parent ||
         (node.parent.type !== "variable_declarator" &&
           !(
@@ -463,6 +709,9 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
         findChildByTypes(node, ["identifier", "simple_identifier"]);
       const name = nameNode ? nameNode.text : "method";
       const kind = parentScope ? "method" : "function";
+      const overloadSig = lang === "java"
+        ? extractOverloadSignature(node.childForFieldName("parameters"), lang)
+        : null;
       return {
         name,
         qualifiedName: parentScope ? `${parentScope}.${name}` : name,
@@ -470,6 +719,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
         kind,
         isAsync: false,
         isExported: node.text.includes("public") || lang === "kotlin",
+        ...(overloadSig ? { overloadSignature: overloadSig } : {}),
         line: loc.startLine,
         endLine: loc.endLine,
         location: loc,
@@ -487,6 +737,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
       const info = extractCDeclaratorInfo(declarator);
       const effectiveClass = info.className || parentScope;
       const kind = effectiveClass ? "method" : "function";
+      const overloadSig = extractOverloadSignature(info.paramsNode, lang);
       return {
         name: info.name,
         qualifiedName: effectiveClass ? `${effectiveClass}.${info.name}` : info.name,
@@ -494,6 +745,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
         kind,
         isAsync: false,
         isExported: false,
+        ...(overloadSig ? { overloadSignature: overloadSig } : {}),
         line: loc.startLine,
         endLine: loc.endLine,
         location: loc,
@@ -509,6 +761,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
     if (type === "method_declaration" || type === "constructor_declaration") {
       const nameNode = node.childForFieldName("name") || findChildByTypes(node, ["identifier"]);
       const name = nameNode ? nameNode.text : "method";
+      const overloadSig = extractOverloadSignature(node.childForFieldName("parameters"), lang);
       return {
         name,
         qualifiedName: parentScope ? `${parentScope}.${name}` : name,
@@ -516,6 +769,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
         kind: "method",
         isAsync: node.text.includes("async"),
         isExported: node.text.includes("public"),
+        ...(overloadSig ? { overloadSignature: overloadSig } : {}),
         line: loc.startLine,
         endLine: loc.endLine,
         location: loc,
@@ -556,6 +810,16 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
       const nameNode = node.childForFieldName("name") || findChildByTypes(node, ["identifier"]);
       const name = nameNode ? nameNode.text : "fn";
       const kind = parentScope ? "method" : "function";
+      const retNode = node.childForFieldName("return_type");
+      let returnType = null;
+      if (retNode) {
+        const cleaned = stripTypeArgsAndQualifier(retNode.text.replace(/^->\s*/, ""));
+        if (cleaned === "Self" && parentScope) {
+          returnType = parentScope;
+        } else if (cleaned && /^[A-Z]/.test(cleaned)) {
+          returnType = cleaned;
+        }
+      }
       return {
         name,
         qualifiedName: parentScope ? `${parentScope}.${name}` : name,
@@ -563,6 +827,7 @@ function extractCallableDescriptor(node, lang, parentScope = null, isExportedCon
         kind,
         isAsync: node.text.includes("async fn"),
         isExported: node.text.startsWith("pub "),
+        ...(returnType ? { returnType } : {}),
         line: loc.startLine,
         endLine: loc.endLine,
         location: loc,
@@ -714,6 +979,8 @@ async function processSourceCode(context) {
       isAsync: desc.isAsync,
       isExported: desc.isExported,
       kind: desc.kind,
+      ...(desc.overloadSignature ? { overloadSignature: desc.overloadSignature } : {}),
+      ...(desc.returnType ? { returnType: desc.returnType } : {}),
       location: desc.location,
     });
     symbols.push({
@@ -915,7 +1182,7 @@ async function processSourceCode(context) {
                     localName: localNode ? localNode.text : exportedNode.text,
                     line: loc.startLine,
                     location: nodeToSourceLocation(spec),
-                    isDefault: false,
+                    isDefault: exportedNode.text === "default",
                   });
                 }
               }
@@ -937,20 +1204,10 @@ async function processSourceCode(context) {
         return;
       }
 
-      if (type === "class_declaration" || type === "class") {
-        const nameNode = node.childForFieldName("name") || node.namedChild(0);
+      if (type === "class_declaration" || type === "class" || type === "abstract_class_declaration") {
+        const nameNode = node.childForFieldName("name") || findChildByTypes(node, ["type_identifier", "identifier"]) || node.namedChild(0);
         const className = nameNode ? nameNode.text : "AnonymousClass";
-        let extendsName = null;
-        for (let i = 0; i < node.namedChildCount; i++) {
-          const c = node.namedChild(i);
-          if (c.type === "class_heritage") {
-            for (let j = 0; j < c.namedChildCount; j++) {
-              if (c.namedChild(j).type === "extends_clause") {
-                extendsName = c.namedChild(j).namedChild(0)?.text || null;
-              }
-            }
-          }
-        }
+        const extendsName = extractBaseClassName(node, lang);
         classes.push({
           name: className,
           line: loc.startLine,
@@ -965,6 +1222,7 @@ async function processSourceCode(context) {
           kind: "class",
           line: loc.startLine,
           location: loc,
+          extends: extendsName,
           isExported: isExportedContext,
         });
         if (isExportedContext && !suppressExportPush) {
@@ -992,40 +1250,43 @@ async function processSourceCode(context) {
 
         const nameNode = node.childForFieldName("name") || node.namedChild(0);
         const valNode = node.childForFieldName("value") || node.namedChild(node.namedChildCount - 1);
-        if (nameNode && valNode && valNode.type === "call_expression") {
-          const fn = valNode.childForFieldName("function") || valNode.namedChild(0);
-          const args = valNode.childForFieldName("arguments") || valNode.namedChild(1);
+        const exprNode = unwrapAwaitAndParens(valNode);
+        if (nameNode && exprNode && exprNode.type === "call_expression") {
+          const fn = exprNode.childForFieldName("function") || exprNode.namedChild(0);
+          const args = exprNode.childForFieldName("arguments") || exprNode.namedChild(1);
           if (fn && args && args.namedChild(0)) {
-            const src = stripQuotes(args.namedChild(0).text);
-            if (fn.text === "require") {
-              const boundSymbols = nameNode.type === "object_pattern"
-                ? extractRequireBindingSymbols(nameNode)
-                : (nameNode.type === "identifier" ? [nameNode.text] : []);
-              const symbolBindings = extractRequireSymbolBindings(nameNode);
-              imports.push({
-                source: src,
-                importedSymbols: boundSymbols,
-                symbolBindings,
-                isExternal: isExternalModule(src),
-                line: loc.startLine,
-                location: loc,
-                importType: "commonjs",
-              });
-              return;
-            }
-            if (fn.type === "import") {
-              imports.push({
-                source: src,
-                importedSymbols: [],
-                symbolBindings: nameNode.type === "identifier"
-                  ? [{ importedName: "*", localName: nameNode.text, isNamespace: true }]
-                  : extractRequireSymbolBindings(nameNode),
-                isExternal: isExternalModule(src),
-                line: loc.startLine,
-                location: loc,
-                importType: "dynamic_import",
-              });
-              return;
+            const src = extractStaticStringLiteral(args.namedChild(0));
+            if (src) {
+              if (fn.text === "require") {
+                const boundSymbols = nameNode.type === "object_pattern"
+                  ? extractRequireBindingSymbols(nameNode)
+                  : (nameNode.type === "identifier" ? [nameNode.text] : []);
+                const symbolBindings = extractRequireSymbolBindings(nameNode);
+                imports.push({
+                  source: src,
+                  importedSymbols: boundSymbols,
+                  symbolBindings,
+                  isExternal: isExternalModule(src),
+                  line: loc.startLine,
+                  location: loc,
+                  importType: "commonjs",
+                });
+                return;
+              }
+              if (fn.type === "import") {
+                imports.push({
+                  source: src,
+                  importedSymbols: [],
+                  symbolBindings: nameNode.type === "identifier"
+                    ? [{ importedName: "*", localName: nameNode.text, isNamespace: true }]
+                    : extractRequireSymbolBindings(nameNode),
+                  isExternal: isExternalModule(src),
+                  line: loc.startLine,
+                  location: loc,
+                  importType: "dynamic_import",
+                });
+                return;
+              }
             }
           }
         }
@@ -1034,6 +1295,29 @@ async function processSourceCode(context) {
           walk(node.namedChild(i), false, parentScope, false);
         }
         return;
+      }
+
+      if (type === "call_expression") {
+        const fn = node.childForFieldName("function") || node.namedChild(0);
+        const args = node.childForFieldName("arguments") || node.namedChild(1);
+        if (fn && fn.type === "import" && args && args.namedChild(0)) {
+          const src = extractStaticStringLiteral(args.namedChild(0));
+          if (src) {
+            imports.push({
+              source: src,
+              importedSymbols: [],
+              symbolBindings: [],
+              isExternal: isExternalModule(src),
+              line: loc.startLine,
+              location: loc,
+              importType: "dynamic_import",
+            });
+          }
+          for (let i = 0; i < node.namedChildCount; i++) {
+            walk(node.namedChild(i), false, parentScope, false);
+          }
+          return;
+        }
       }
 
       if (type === "assignment_expression") {
@@ -1058,9 +1342,15 @@ async function processSourceCode(context) {
                   const k = entry.childForFieldName("key") || entry.namedChild(0);
                   const v = entry.childForFieldName("value") || entry.namedChild(1);
                   if (k) {
+                    const pairLocalName =
+                      v && v.type === "identifier"
+                        ? v.text
+                        : v && (v.type === "arrow_function" || v.type === "function_expression" || v.type === "generator_function")
+                          ? inferCallbackName(v)
+                          : k.text;
                     exportsList.push({
                       name: k.text,
-                      localName: v && v.type === "identifier" ? v.text : k.text,
+                      localName: pairLocalName,
                       line: nodeToSourceLocation(entry).startLine,
                       location: nodeToSourceLocation(entry),
                       isDefault: false,
@@ -1080,7 +1370,7 @@ async function processSourceCode(context) {
               const fnNode = right.childForFieldName("function") || right.namedChild(0);
               const argsNode = right.childForFieldName("arguments") || right.namedChild(1);
               if (fnNode && fnNode.text === "require" && argsNode && argsNode.namedChildCount > 0) {
-                const reqSrc = stripQuotes(argsNode.namedChild(0).text);
+                const reqSrc = extractStaticStringLiteral(argsNode.namedChild(0));
                 if (reqSrc) {
                   exportsList.push({
                     name: "*",
@@ -1091,13 +1381,28 @@ async function processSourceCode(context) {
                     isWildcard: true,
                     reexportFrom: reqSrc,
                   });
+                  imports.push({
+                    source: reqSrc,
+                    importedSymbols: ["*"],
+                    symbolBindings: [{ importedName: "*", localName: "*", isNamespace: true }],
+                    isExternal: isExternalModule(reqSrc),
+                    line: loc.startLine,
+                    location: loc,
+                    importType: "commonjs",
+                  });
                 }
               }
             }
-          } else if (obj && prop && obj.text === "exports") {
+          } else if (obj && prop && (obj.text === "exports" || obj.text === "module.exports")) {
+            const expLocal =
+              right.type === "identifier"
+                ? right.text
+                : (right.type === "arrow_function" || right.type === "function_expression" || right.type === "generator_function")
+                  ? prop.text
+                  : prop.text;
             exportsList.push({
               name: prop.text,
-              localName: right.type === "identifier" ? right.text : prop.text,
+              localName: expLocal,
               line: loc.startLine,
               location: loc,
               isDefault: false,
@@ -1167,7 +1472,10 @@ async function processSourceCode(context) {
         const symbolBindings = [];
         for (let i = 0; i < node.namedChildCount; i++) {
           const item = node.namedChild(i);
-          if (item === modNode) continue;
+          if (modNode && (item.id === modNode.id || (item.startIndex === modNode.startIndex && item.endIndex === modNode.endIndex))) {
+            continue;
+          }
+          if (item.type === "relative_import") continue;
           if (item.type === "wildcard_import") {
             symbolBindings.push({ importedName: "*", localName: "*", isNamespace: true });
           } else if (item.type === "aliased_import") {
@@ -1303,7 +1611,7 @@ async function processSourceCode(context) {
           line: loc.startLine,
           endLine: loc.endLine,
           isExported: node.text.includes("public") || lang === "kotlin",
-          extends: null,
+          extends: classScope.extendsName,
           location: loc,
         });
         symbols.push({
@@ -1311,6 +1619,7 @@ async function processSourceCode(context) {
           qualifiedName: classScope.className,
           kind: classScope.kind,
           line: loc.startLine,
+          extends: classScope.extendsName,
           location: loc,
         });
         for (let i = 0; i < node.namedChildCount; i++) {
@@ -1357,7 +1666,7 @@ async function processSourceCode(context) {
           line: loc.startLine,
           endLine: loc.endLine,
           isExported: false,
-          extends: null,
+          extends: classScope.extendsName,
           location: loc,
         });
         symbols.push({
@@ -1365,6 +1674,7 @@ async function processSourceCode(context) {
           qualifiedName: classScope.className,
           kind: classScope.kind,
           line: loc.startLine,
+          extends: classScope.extendsName,
           location: loc,
         });
         for (let i = 0; i < node.namedChildCount; i++) {
@@ -1432,7 +1742,7 @@ async function processSourceCode(context) {
           line: loc.startLine,
           endLine: loc.endLine,
           isExported: node.text.includes("public"),
-          extends: null,
+          extends: classScope.extendsName,
           location: loc,
         });
         symbols.push({
@@ -1440,6 +1750,7 @@ async function processSourceCode(context) {
           qualifiedName: classScope.className,
           kind: classScope.kind,
           line: loc.startLine,
+          extends: classScope.extendsName,
           location: loc,
         });
         for (let i = 0; i < node.namedChildCount; i++) {
@@ -1721,7 +2032,7 @@ async function processSourceCode(context) {
           line: loc.startLine,
           endLine: loc.endLine,
           isExported: false,
-          extends: null,
+          extends: classScope.extendsName,
           location: loc,
         });
         symbols.push({
@@ -1729,6 +2040,7 @@ async function processSourceCode(context) {
           qualifiedName: classScope.className,
           kind: classScope.kind,
           line: loc.startLine,
+          extends: classScope.extendsName,
           location: loc,
         });
         for (let i = 0; i < node.namedChildCount; i++) {
@@ -1775,7 +2087,25 @@ async function processSourceCode(context) {
 
   const securityRegistry = getDefaultRegistry();
 
-  function detectFileFrameworks(fileImportsList, rootAst) {
+  const FRAMEWORK_LANGUAGE_MAP = {
+    express: new Set(["javascript", "typescript", "tsx"]),
+    "react-next": new Set(["javascript", "typescript", "tsx"]),
+    "python-web": new Set(["python"]),
+    spring: new Set(["java", "kotlin"]),
+    aspnet: new Set(["c_sharp", "csharp"]),
+    "go-web": new Set(["go"]),
+    "rust-web": new Set(["rust"]),
+    laravel: new Set(["php"]),
+  };
+
+  function isFrameworkAllowedForLanguage(fwId, languageName) {
+    if (!languageName) return true;
+    const allowed = FRAMEWORK_LANGUAGE_MAP[fwId];
+    if (!allowed) return true;
+    return allowed.has(String(languageName).toLowerCase());
+  }
+
+  function detectFileFrameworks(fileImportsList, rootAst, languageName = "") {
     const fwIds = new Set();
     const packs = securityRegistry.getFrameworkPacks();
     const importStrings = [];
@@ -1787,6 +2117,7 @@ async function processSourceCode(context) {
     const headerText = rootAst && rootAst.text ? rootAst.text.slice(0, 4000) : "";
 
     for (const fw of packs) {
+      if (!isFrameworkAllowedForLanguage(fw.id, languageName)) continue;
       const candidates = [...(fw.imports || []), ...(fw.packages || [])];
       let matched = false;
       for (const pat of candidates) {
@@ -1814,6 +2145,27 @@ async function processSourceCode(context) {
       if (matched) fwIds.add(fw.id);
     }
     return fwIds.size > 0 ? fwIds : null;
+  }
+
+  function findFunctionParamsNode(functionNode) {
+    if (!functionNode) return null;
+    const byField =
+      functionNode.childForFieldName("parameters") ||
+      functionNode.childForFieldName("parameter");
+    if (byField) return byField;
+    for (let i = 0; i < functionNode.namedChildCount; i++) {
+      const ch = functionNode.namedChild(i);
+      if (
+        ch &&
+        (ch.type === "function_value_parameters" ||
+          ch.type === "formal_parameters" ||
+          ch.type === "parameters" ||
+          ch.type === "parameter_list")
+      ) {
+        return ch;
+      }
+    }
+    return null;
   }
 
   function detectEntrypointSpec(desc, functionNode, grammarId, frameworksSet) {
@@ -1858,9 +2210,7 @@ async function processSourceCode(context) {
             if (m.decorators.some((d) => new RegExp(`(?:^|\\.)\\s*${d}\\s*(?:\\(|$)`).test(decText.replace(/^@/, "")))) {
               const taintedIndices = new Set(m.taintedParamIndices || []);
               // Also seed any parameter explicitly typed with Request/WebSocket or Query/Path/Body default
-              const paramsNode =
-                functionNode.childForFieldName("parameters") ||
-                functionNode.childForFieldName("parameter");
+              const paramsNode = findFunctionParamsNode(functionNode);
               if (paramsNode) {
                 let pIdx = 0;
                 for (let k = 0; k < paramsNode.namedChildCount; k++) {
@@ -1892,21 +2242,27 @@ async function processSourceCode(context) {
 
       // 3. Annotated parameters (@RequestParam, @PathVariable, [FromQuery], etc.)
       if (m.paramAnnotations.length > 0) {
-        const paramsNode =
-          functionNode.childForFieldName("parameters") ||
-          functionNode.childForFieldName("parameter");
+        const paramsNode = findFunctionParamsNode(functionNode);
         if (paramsNode) {
           const taintedIndices = [];
           let paramIdx = 0;
+          let pendingModifierText = "";
           for (let i = 0; i < paramsNode.namedChildCount; i++) {
             const p = paramsNode.namedChild(i);
             if (!p || p.type === "comment") continue;
+            if (p.type === "parameter_modifiers" || p.type === "modifiers" || p.type === "annotation") {
+              pendingModifierText = pendingModifierText ? `${pendingModifierText} ${p.text || ""}` : (p.text || "");
+              continue;
+            }
             if (p.type === "formal_parameter" || p.type === "parameter" || p.type === "function_value_parameter" || p.type === "spread_parameter") {
-              const pText = p.text || "";
+              const pText = `${pendingModifierText} ${p.text || ""}`.trim();
+              pendingModifierText = "";
               if (m.paramAnnotations.some((ann) => new RegExp(`(?:@|\\[)\\s*${ann}\\b`).test(pText))) {
                 taintedIndices.push(paramIdx);
               }
               paramIdx++;
+            } else {
+              pendingModifierText = "";
             }
           }
           if (taintedIndices.length > 0) {
@@ -1924,9 +2280,7 @@ async function processSourceCode(context) {
 
       // 4. Typed HTTP request parameter types (`NextRequest`, `Request`, etc. without guessing untyped params)
       if (m.paramTypeNames.length > 0) {
-        const paramsNode =
-          functionNode.childForFieldName("parameters") ||
-          functionNode.childForFieldName("parameter");
+        const paramsNode = findFunctionParamsNode(functionNode);
         if (paramsNode) {
           const taintedIndices = [];
           let paramIdx = 0;
@@ -1978,7 +2332,7 @@ async function processSourceCode(context) {
     return null;
   }
 
-  detectedFrameworks = detectFileFrameworks(imports, rootNode);
+  detectedFrameworks = detectFileFrameworks(imports, rootNode, lang);
   const exportedNameSet = new Set(exportsList.map((e) => e.name).filter(Boolean));
   const capturedSnapshotsBySpan = new Map();
 

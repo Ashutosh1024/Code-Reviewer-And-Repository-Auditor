@@ -306,6 +306,54 @@ function callingFn() { targetFn(); }
     assert.strictEqual(repoIndex.schemaVersion, "1.0.0", "Repository schema remains 1.0.0");
   });
 
+  // 11. Precision fixes: overload/same-name call exclusion, canonical callerId visited key, and scaled blast radius
+  await runAsyncTest("Excludes unrelated resolved callees, distinguishes same-named callers, and scales blast radius", async () => {
+    const repoA = await makeEnvelope(
+      "src/userRepo.js",
+      `export class UserRepo { save(x) { return x; } }`
+    );
+    const repoB = await makeEnvelope(
+      "src/orderRepo.js",
+      `export class OrderRepo { save(x) { return x; } }`
+    );
+    const ctrlA = await makeEnvelope(
+      "src/userCtrl.js",
+      `import { UserRepo } from "./userRepo"; export function handle() { const r = new UserRepo(); return r.save(1); }`
+    );
+    const ctrlB = await makeEnvelope(
+      "src/orderCtrl.js",
+      `import { OrderRepo } from "./orderRepo"; import { handle as uHandle } from "./userCtrl"; export function handle() { uHandle(); const r = new OrderRepo(); return r.save(2); }`
+    );
+
+    const repoIndex = buildRepositoryIndex({
+      repositoryId: "repo-impact-precision",
+      name: "Impact Precision Test",
+      files: [repoA, repoB, ctrlA, ctrlB],
+    });
+
+    const userSaveSym = repoIndex.symbols.items.find((s) => s.relativePath === "src/userRepo.js" && s.name === "save");
+    assert.ok(userSaveSym, "Expected UserRepo.save symbol");
+    const symImpact = analyzeSymbolImpact({
+      changedSymbols: [userSaveSym.id],
+      repositoryIndex: repoIndex,
+    });
+    const callerFiles = symImpact.affectedSymbols.map((s) => s.relativePath);
+    assert.ok(callerFiles.includes("src/userCtrl.js"), "UserCtrl.handle calls UserRepo.save");
+    assert.ok(callerFiles.includes("src/orderCtrl.js"), "Transitive caller OrderCtrl.handle (same name 'handle') must also be tracked via canonical symbolId");
+    // Changing UserRepo.save directly must NOT attribute OrderRepo.save's direct call as depth=1 in orderCtrl
+    const directCallers = symImpact.affectedSymbols.filter((s) => s.impactType === "direct").map((s) => s.relativePath);
+    assert.deepStrictEqual(directCallers, ["src/userCtrl.js"]);
+
+    // Large repo scaling: 8 affected files out of 200 (4%) must not inflate to 'critical'
+    const largeLow = computeBlastRadius({ totalAffectedFiles: 8, totalRepoFiles: 200, totalAffectedModules: 1, hasCircular: false });
+    assert.strictEqual(largeLow.blastRadius, "low");
+    assert.strictEqual(largeLow.isHighBlastRadius, false);
+
+    // Circular dependency elevates 'low' to 'medium'
+    const circularMedium = computeBlastRadius({ totalAffectedFiles: 1, totalRepoFiles: 20, totalAffectedModules: 1, hasCircular: true });
+    assert.strictEqual(circularMedium.blastRadius, "medium");
+  });
+
   finish("Step 14 Tests Finished");
 }
 

@@ -154,7 +154,6 @@ module.exports = [
       modules: ["html", "markupsafe"],
       callees: ["escape"],
       exactReceivers: ["html", "markupsafe"],
-      allowBareCall: true,
     },
   },
   {

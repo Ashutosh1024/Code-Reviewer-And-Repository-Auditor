@@ -259,6 +259,137 @@ import secret from "../../../outside/secret";
     assert(stats.circularDependenciesCount >= 1);
   });
 
+  // --- 9. PHASE 2 TASK 2.1 REGRESSION TESTS ---
+  const rootIndexEnv = await analyzeCode({
+    filename: "index.ts",
+    extension: ".ts",
+    content: `export default function rootBootstrap() { return "root"; }\n`,
+    relativePath: "index.ts",
+  });
+  const dottedUtilEnv = await analyzeCode({
+    filename: "v1.utils.ts",
+    extension: ".ts",
+    content: `export function parseV1() { return 1; }\n`,
+    relativePath: "src/v1.utils.ts",
+  });
+  const dynModEnv = await analyzeCode({
+    filename: "dynMod.ts",
+    extension: ".ts",
+    content: `export function runDyn() { return "dyn"; }\n`,
+    relativePath: "src/dynMod.ts",
+  });
+  const defaultReexportTargetEnv = await analyzeCode({
+    filename: "defTarget.ts",
+    extension: ".ts",
+    content: `function localImpl() { return 7; }\nexport { localImpl as default };\n`,
+    relativePath: "src/defTarget.ts",
+  });
+  const barrelCoreEnv = await analyzeCode({
+    filename: "core.js",
+    extension: ".js",
+    content: `exports.greet = function greet() { return "hi"; };\n`,
+    relativePath: "src/cjs/core.js",
+  });
+  const barrelEntryEnv = await analyzeCode({
+    filename: "barrel.js",
+    extension: ".js",
+    content: `module.exports = require("./core");\n`,
+    relativePath: "src/cjs/barrel.js",
+  });
+  const consumerTsEnv = await analyzeCode({
+    filename: "entry.ts",
+    extension: ".ts",
+    content: `
+import boot from ".";
+import { parseV1 } from "./src/v1.utils";
+import defFn from "./src/defTarget";
+
+export async function main(dynamicPath: string, name: string) {
+  const m1 = await import("./src/dynMod");
+  const { runDyn } = await import("./src/dynMod");
+  await import("./src/dynMod");
+  const ignoredReq = require(dynamicPath);
+  const ignoredImp = import(dynamicPath);
+  const ignoredTpl = await import(\`./src/\${name}\`);
+  boot();
+  parseV1();
+  defFn();
+  return [m1, runDyn, ignoredReq, ignoredImp, ignoredTpl];
+}
+`,
+    relativePath: "entry.ts",
+  });
+
+  const task21Index = buildRepositoryIndex({
+    repositoryId: "task21-dep-regressions",
+    files: [
+      rootIndexEnv,
+      dottedUtilEnv,
+      dynModEnv,
+      defaultReexportTargetEnv,
+      barrelCoreEnv,
+      barrelEntryEnv,
+      consumerTsEnv,
+    ],
+  });
+  const t21Edges = task21Index.dependencies.resolvedGraph.edges;
+
+  it("9.1 Resolves root '.' import to root index.ts without leading './' mismatch", () => {
+    const edge = t21Edges.find((e) => e.sourceRelativePath === "entry.ts" && e.targetModule === ".");
+    assert(edge, "Missing root '.' dependency edge");
+    assert.strictEqual(edge.resolved, true);
+    assert.strictEqual(edge.isExternal, false);
+    assert.strictEqual(edge.targetRelativePath, "index.ts");
+    const defSym = edge.resolvedSymbols.find((s) => s.importedName === "default");
+    assert(defSym && defSym.status === "resolved");
+    assert(defSym.resolvedSymbolId.includes("rootBootstrap"));
+  });
+
+  it("9.2 Resolves dotted module names ('./src/v1.utils') to matching source extension", () => {
+    const edge = t21Edges.find((e) => e.sourceRelativePath === "entry.ts" && e.targetModule === "./src/v1.utils");
+    assert(edge, "Missing dotted module edge");
+    assert.strictEqual(edge.resolved, true);
+    assert.strictEqual(edge.targetRelativePath, "src/v1.utils.ts");
+    const sym = edge.resolvedSymbols.find((s) => s.importedName === "parseV1");
+    assert(sym && sym.status === "resolved");
+  });
+
+  it("9.3 Extracts await import('./src/dynMod') and ignores non-literal dynamicPath / template expressions", () => {
+    const dynEdge = t21Edges.find(
+      (e) => e.sourceRelativePath === "entry.ts" && e.targetModule === "./src/dynMod" && e.importType === "dynamic_import"
+    );
+    assert(dynEdge, "await import('./src/dynMod') must produce a dynamic_import edge");
+    assert.strictEqual(dynEdge.resolved, true);
+    assert.strictEqual(dynEdge.targetRelativePath, "src/dynMod.ts");
+    assert(
+      dynEdge.resolvedSymbols.some((s) => s.importedName === "runDyn" && s.status === "resolved"),
+      "Destructured await import symbol must resolve"
+    );
+
+    // Negative checks: dynamicPath / template interpolation must NOT create external edges
+    assert.strictEqual(
+      t21Edges.some((e) => e.targetModule === "dynamicPath" || String(e.targetModule).includes("${name}")),
+      false,
+      "Non-literal require(expr)/import(expr) must not be classified as literal external modules"
+    );
+  });
+
+  it("9.4 Creates barrel-to-target edge for module.exports = require('./core') and resolves export { fn as default }", () => {
+    const barrelEdge = t21Edges.find(
+      (e) => e.sourceRelativePath === "src/cjs/barrel.js" && e.targetModule === "./core"
+    );
+    assert(barrelEdge, "module.exports = require('./core') must emit an outgoing dependency edge");
+    assert.strictEqual(barrelEdge.resolved, true);
+    assert.strictEqual(barrelEdge.isExternal, false);
+    assert.strictEqual(barrelEdge.targetRelativePath, "src/cjs/core.js");
+
+    const defEdge = t21Edges.find((e) => e.sourceRelativePath === "entry.ts" && e.targetModule === "./src/defTarget");
+    assert(defEdge && defEdge.resolved);
+    const defSym = defEdge.resolvedSymbols.find((s) => s.importedName === "default");
+    assert(defSym && defSym.status === "resolved", "export { localImpl as default } must resolve default import");
+    assert(defSym.resolvedSymbolId.includes("localImpl"));
+  });
+
   finish("=== STEP 7 TESTS COMPLETE");
 }
 

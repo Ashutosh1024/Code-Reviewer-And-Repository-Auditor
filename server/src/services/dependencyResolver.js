@@ -61,7 +61,11 @@ const INDEX_FILENAMES = [
  */
 function normalizeRepoPath(p) {
   if (!p) return "";
-  return p.replace(/\\/g, "/").replace(/^\/+/, "");
+  let norm = p.replace(/\\/g, "/").replace(/^\/+/, "");
+  while (norm.startsWith("./")) {
+    norm = norm.slice(2);
+  }
+  return norm === "." ? "" : norm;
 }
 
 /**
@@ -177,11 +181,14 @@ function matchFirstCandidate(candidates, fileMap) {
  * Generates file + index candidates for a base repo-relative path without traversing outside root.
  */
 function buildExtensionCandidates(basePath, extensions = RESOLUTION_EXTENSIONS, indexFiles = INDEX_FILENAMES) {
-  const candidates = [basePath];
-  const ext = path.posix.extname(basePath);
-  if (!ext) {
-    for (const candidateExt of extensions) {
-      candidates.push(`${basePath}${candidateExt}`);
+  const candidates = basePath ? [basePath] : [];
+  const ext = path.posix.extname(basePath).toLowerCase();
+  const isKnownExt = Boolean(ext && extensions.includes(ext));
+  if (!ext || !isKnownExt) {
+    if (basePath) {
+      for (const candidateExt of extensions) {
+        candidates.push(`${basePath}${candidateExt}`);
+      }
     }
     for (const idx of indexFiles) {
       candidates.push(basePath ? `${basePath}/${idx}` : idx);
@@ -227,13 +234,18 @@ function resolvePythonModulePath({ sourceDir, targetModule, importedSymbols, fil
     }
 
     const joined = baseDir ? (remainder ? `${baseDir}/${remainder}` : baseDir) : remainder;
-    const candidates = buildExtensionCandidates(joined, [".py", ".pyw"], ["__init__.py"]);
-    if (!remainder && Array.isArray(importedSymbols)) {
+    const candidates = [];
+    const matchedSubmodules = [];
+    if (!remainder && Array.isArray(importedSymbols) && importedSymbols.length > 0) {
       for (const sym of importedSymbols) {
         const subPath = joined ? `${joined}/${sym}` : sym;
-        candidates.push(`${subPath}.py`, `${subPath}/__init__.py`);
+        const subCandidates = [`${subPath}.py`, `${subPath}.pyw`, `${subPath}/__init__.py`];
+        candidates.push(...subCandidates);
+        const subMatch = matchFirstCandidate(subCandidates, fileMap);
+        if (subMatch) matchedSubmodules.push(subMatch.fileId);
       }
     }
+    candidates.push(...buildExtensionCandidates(joined, [".py", ".pyw"], ["__init__.py"]));
 
     const matched = matchFirstCandidate(candidates, fileMap);
     if (matched) {
@@ -241,6 +253,7 @@ function resolvePythonModulePath({ sourceDir, targetModule, importedSymbols, fil
         isExternal: false,
         resolvedFileId: matched.fileId,
         resolvedRelativePath: matched.identity.relativePath,
+        ...(matchedSubmodules.length > 1 ? { packageFileIds: Array.from(new Set(matchedSubmodules)) } : {}),
         resolutionError: null,
       };
     }
@@ -286,6 +299,7 @@ function resolveRustModulePath({ sourceRelativePath, sourceDir, targetModule, im
   const normSource = normalizeRepoPath(sourceRelativePath);
   const srcBase = path.posix.basename(normSource);
   const srcStem = path.posix.basename(normSource, ".rs");
+  const isModContainer = srcBase === "lib.rs" || srcBase === "main.rs" || srcBase === "mod.rs";
 
   // Determine crate source root (prefer src/ if src/lib.rs or src/main.rs exists)
   let crateRoot = "";
@@ -295,7 +309,6 @@ function resolveRustModulePath({ sourceRelativePath, sourceDir, targetModule, im
 
   if (importType === "rust_mod" || trimmed.startsWith("mod::")) {
     const modName = trimmed.replace(/^mod::/, "").trim();
-    const isModContainer = srcBase === "lib.rs" || srcBase === "main.rs" || srcBase === "mod.rs";
     const modBaseDir = isModContainer
       ? (sourceDir === "." ? "" : sourceDir)
       : (sourceDir && sourceDir !== "." ? `${sourceDir}/${srcStem}` : srcStem);
@@ -335,9 +348,12 @@ function resolveRustModulePath({ sourceRelativePath, sourceDir, targetModule, im
     rest = rest.slice("crate::".length);
   } else if (rest.startsWith("self::")) {
     rest = rest.slice("self::".length);
+    if (!isModContainer) {
+      baseDir = baseDir ? `${baseDir}/${srcStem}` : srcStem;
+    }
   } else {
     // Count `super::` prefixes (from non-mod.rs file, one super moves up from file stem dir)
-    let isNonModFile = srcBase !== "lib.rs" && srcBase !== "main.rs" && srcBase !== "mod.rs";
+    let isNonModFile = !isModContainer;
     while (rest.startsWith("super::")) {
       rest = rest.slice("super::".length);
       if (isNonModFile) {
@@ -405,8 +421,10 @@ function resolvePackageImport({ targetModule, importType, importedSymbols, repoC
   const candidates = [];
 
   if (importType === "go_import") {
+    const hasGoModules = repoContext && Array.isArray(repoContext.goModules) && repoContext.goModules.length > 0;
+
     // 1. Exact Go module path resolution using go.mod `module <name>` prefix
-    if (repoContext && Array.isArray(repoContext.goModules) && repoContext.goModules.length > 0) {
+    if (hasGoModules) {
       for (const modName of repoContext.goModules) {
         if (trimmed === modName || trimmed.startsWith(`${modName}/`)) {
           const subDir = trimmed === modName ? "" : trimmed.slice(modName.length + 1);
@@ -429,27 +447,44 @@ function resolvePackageImport({ targetModule, importType, importedSymbols, repoC
           };
         }
       }
+      // When go.mod declares module path(s), non-matching package paths are external
+      return { isExternal: true, resolvedFileId: null, resolvedRelativePath: null, resolutionError: null };
     }
 
-    // 2. Suffix fallback when go.mod wasn't supplied (e.g. "myrepo/utils" -> "utils" or "internal/utils")
+    // 2. Conservative suffix fallback only when go.mod wasn't supplied (e.g. "myrepo/internal/auth" -> "internal/auth")
     const segments = trimmed.split("/").filter(Boolean);
+    const looksLikeExternalHost = segments.length >= 2 && segments[0].includes(".");
     if (repoContext && segments.length > 0) {
-      for (let start = 0; start < segments.length; start++) {
-        const dirSuffix = segments.slice(start).join("/");
-        for (const [dirPath, dirFiles] of repoContext.filesByDir.entries()) {
-          if (dirPath === dirSuffix || dirPath.endsWith(`/${dirSuffix}`)) {
-            const goFiles = dirFiles.filter((f) => normalizeRepoPath(f.identity.relativePath).endsWith(".go"));
-            if (goFiles.length > 0) {
-              return {
-                isExternal: false,
-                resolvedFileId: goFiles[0].fileId,
-                resolvedRelativePath: goFiles[0].identity.relativePath,
-                packageFileIds: goFiles.map((f) => f.fileId),
-                resolutionError: null,
-              };
+      let bestSegCount = 0;
+      let bestMatches = [];
+      for (const [dirPath, dirFiles] of repoContext.filesByDir.entries()) {
+        if (!dirPath) continue;
+        const dirSegCount = dirPath.split("/").filter(Boolean).length;
+        if (looksLikeExternalHost && dirSegCount < 2) continue;
+        if (trimmed === dirPath || trimmed.endsWith(`/${dirPath}`)) {
+          const goFiles = dirFiles.filter((f) => normalizeRepoPath(f.identity.relativePath).endsWith(".go"));
+          if (goFiles.length > 0) {
+            if (dirSegCount > bestSegCount) {
+              bestSegCount = dirSegCount;
+              bestMatches = [goFiles];
+            } else if (dirSegCount === bestSegCount) {
+              bestMatches.push(goFiles);
             }
           }
         }
+      }
+      if (bestMatches.length === 1) {
+        const goFiles = bestMatches[0];
+        return {
+          isExternal: false,
+          resolvedFileId: goFiles[0].fileId,
+          resolvedRelativePath: goFiles[0].identity.relativePath,
+          packageFileIds: goFiles.map((f) => f.fileId),
+          resolutionError: null,
+        };
+      }
+      if (bestMatches.length > 1) {
+        return { isExternal: false, resolvedFileId: null, resolvedRelativePath: null, resolutionError: "AMBIGUOUS_MODULE" };
       }
     }
     return { isExternal: true, resolvedFileId: null, resolvedRelativePath: null, resolutionError: null };
@@ -498,18 +533,32 @@ function resolvePackageImport({ targetModule, importType, importedSymbols, repoC
       }
     }
 
-    // Fallback PSR-4 normalized path suffix match (exact then case-insensitive if unique)
+    // Fallback PSR-4 normalized path suffix match (segment-boundary enforced; exact case before case-insensitive)
     const slashPath = parts.join("/");
+    const slashLower = slashPath.toLowerCase();
+    const exactPhpMatches = [];
+    const ciPhpMatches = [];
     for (const normPath of fileMap.keys()) {
-      if (normPath.endsWith(`${slashPath}.php`) || normPath.toLowerCase().endsWith(`${slashPath.toLowerCase()}.php`)) {
-        const matched = fileMap.get(normPath);
-        return {
-          isExternal: false,
-          resolvedFileId: matched.fileId,
-          resolvedRelativePath: matched.identity.relativePath,
-          resolutionError: null,
-        };
+      if (normPath === `${slashPath}.php` || normPath.endsWith(`/${slashPath}.php`)) {
+        exactPhpMatches.push(fileMap.get(normPath));
+      } else {
+        const lowerPath = normPath.toLowerCase();
+        if (lowerPath === `${slashLower}.php` || lowerPath.endsWith(`/${slashLower}.php`)) {
+          ciPhpMatches.push(fileMap.get(normPath));
+        }
       }
+    }
+    const phpMatches = exactPhpMatches.length > 0 ? exactPhpMatches : ciPhpMatches;
+    if (phpMatches.length === 1) {
+      return {
+        isExternal: false,
+        resolvedFileId: phpMatches[0].fileId,
+        resolvedRelativePath: phpMatches[0].identity.relativePath,
+        resolutionError: null,
+      };
+    }
+    if (phpMatches.length > 1) {
+      return { isExternal: false, resolvedFileId: null, resolvedRelativePath: null, resolutionError: "AMBIGUOUS_MODULE" };
     }
 
     return { isExternal: true, resolvedFileId: null, resolvedRelativePath: null, resolutionError: null };
@@ -572,17 +621,25 @@ function resolvePackageImport({ targetModule, importType, importedSymbols, repoC
       };
     }
 
+    const suffixMatches = [];
     for (const [normPath, fileEntry] of fileMap.entries()) {
       for (const ext of exts) {
         if (normPath.endsWith(`/${relPath}${ext}`) || normPath === `${relPath}${ext}`) {
-          return {
-            isExternal: false,
-            resolvedFileId: fileEntry.fileId,
-            resolvedRelativePath: fileEntry.identity.relativePath,
-            resolutionError: null,
-          };
+          suffixMatches.push(fileEntry);
+          break;
         }
       }
+    }
+    if (suffixMatches.length === 1) {
+      return {
+        isExternal: false,
+        resolvedFileId: suffixMatches[0].fileId,
+        resolvedRelativePath: suffixMatches[0].identity.relativePath,
+        resolutionError: null,
+      };
+    }
+    if (suffixMatches.length > 1) {
+      return { isExternal: false, resolvedFileId: null, resolvedRelativePath: null, resolutionError: "AMBIGUOUS_MODULE" };
     }
 
     return { isExternal: true, resolvedFileId: null, resolvedRelativePath: null, resolutionError: null };
@@ -771,20 +828,31 @@ function resolveModulePath({
   }
 
   // Standard relative path resolution (JS/TS, PHP require/include, etc.)
+  const slashTrimmed = trimmed.replace(/\\/g, "/");
   const isExplicitRelative =
-    trimmed.startsWith("./") ||
-    trimmed.startsWith("../") ||
-    trimmed === "." ||
-    trimmed === "..";
+    slashTrimmed.startsWith("./") ||
+    slashTrimmed.startsWith("../") ||
+    slashTrimmed === "." ||
+    slashTrimmed === "..";
 
-  if (!isExplicitRelative && !trimmed.startsWith("/")) {
+  if (!isExplicitRelative && !slashTrimmed.startsWith("/")) {
     if (effectiveImportType === "php_require" && isLocalHint) {
-      // PHP bare relative filename like `require 'helpers.php';`
-      const joined = path.posix.normalize(sourceDir ? `${sourceDir}/${trimmed}` : trimmed);
-      const matched = matchFirstCandidate(
-        [...buildExtensionCandidates(joined, [".php"], ["index.php"]), ...buildExtensionCandidates(normalizeRepoPath(trimmed), [".php"], ["index.php"])],
-        fileMap
-      );
+      // PHP bare relative filename like `require 'helpers.php';` or `require 'sub/../../../secret.php';`
+      const joined = path.posix.normalize(sourceDir ? `${sourceDir}/${slashTrimmed}` : slashTrimmed);
+      if (escapesRepoRoot(joined)) {
+        return {
+          isExternal: false,
+          resolvedFileId: null,
+          resolvedRelativePath: null,
+          resolutionError: "PATH_TRAVERSAL_OUTSIDE_REPOSITORY",
+        };
+      }
+      const rootNorm = path.posix.normalize(slashTrimmed);
+      const candidates = [...buildExtensionCandidates(joined, [".php"], ["index.php"])];
+      if (!escapesRepoRoot(rootNorm)) {
+        candidates.push(...buildExtensionCandidates(normalizeRepoPath(rootNorm), [".php"], ["index.php"]));
+      }
+      const matched = matchFirstCandidate(candidates, fileMap);
       if (matched) {
         return {
           isExternal: false,
@@ -810,10 +878,10 @@ function resolveModulePath({
   }
 
   let targetNormalized;
-  if (trimmed.startsWith("/")) {
-    targetNormalized = path.posix.normalize(trimmed.slice(1));
+  if (slashTrimmed.startsWith("/")) {
+    targetNormalized = path.posix.normalize(slashTrimmed.slice(1));
   } else {
-    targetNormalized = path.posix.normalize(sourceDir ? `${sourceDir}/${trimmed}` : trimmed);
+    targetNormalized = path.posix.normalize(sourceDir ? `${sourceDir}/${slashTrimmed}` : slashTrimmed);
   }
 
   if (escapesRepoRoot(targetNormalized)) {
@@ -1156,8 +1224,31 @@ function resolveImportedSymbols({
         candidateIds: finalRes.candidateIds,
       });
     } else {
-      // Java/Kotlin wildcard imports or C# namespace `using System.Linq` shouldn't warn on namespace symbol
-      if (importType === "csharp_using" || ((importType === "java_import" || importType === "kotlin_import") && binding.importedName.includes("."))) {
+      // Python `from . import submod` imports a submodule file directly as a namespace binding
+      const pySubmodFile = importType === "python_from"
+        ? candidateFiles.find((cf) => {
+            const rp = normalizeRepoPath(cf.identity?.relativePath || "");
+            return (
+              rp === `${binding.importedName}.py` ||
+              rp === `${binding.importedName}.pyw` ||
+              rp.endsWith(`/${binding.importedName}.py`) ||
+              rp.endsWith(`/${binding.importedName}.pyw`) ||
+              rp === `${binding.importedName}/__init__.py` ||
+              rp.endsWith(`/${binding.importedName}/__init__.py`)
+            );
+          })
+        : null;
+      if (pySubmodFile) {
+        results.push({
+          importedName: binding.importedName,
+          localName: binding.localName || binding.importedName,
+          resolvedSymbolId: null,
+          status: "namespace",
+          resolvedTargetFileId: pySubmodFile.fileId,
+          resolvedTargetRelativePath: pySubmodFile.identity.relativePath,
+        });
+      } else if (importType === "csharp_using" || ((importType === "java_import" || importType === "kotlin_import") && binding.importedName.includes("."))) {
+        // Java/Kotlin wildcard imports or C# namespace `using System.Linq` shouldn't warn on namespace symbol
         results.push({
           importedName: binding.importedName,
           localName: binding.localName || binding.importedName,
@@ -1483,7 +1574,9 @@ function resolveRepositoryDependencies({
         code: errorCode,
         message: errorCode === "PATH_TRAVERSAL_OUTSIDE_REPOSITORY"
           ? `Module path '${targetModule}' resolves outside the repository boundary.`
-          : `Module '${targetModule}' referenced in '${sourceRelativePath}' could not be resolved inside the repository.`,
+          : errorCode === "AMBIGUOUS_MODULE"
+            ? `Module '${targetModule}' referenced in '${sourceRelativePath}' matches multiple repository files ambiguously.`
+            : `Module '${targetModule}' referenced in '${sourceRelativePath}' could not be resolved inside the repository.`,
         fileId: sourceFileId,
         relativePath: sourceRelativePath,
         line,

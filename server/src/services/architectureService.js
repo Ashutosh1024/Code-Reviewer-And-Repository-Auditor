@@ -17,10 +17,23 @@ const ARCHITECTURE_SCHEMA_VERSION = "1.0.0";
 
 // Common entry point filename patterns
 const ENTRY_POINT_PATTERNS = [
-  /^(server|app|index|main|start|bundle)\.(js|jsx|ts|tsx|mjs|cjs|py|go|rs|rb)$/i,
-  /^main\.(go|rs|py|c|cpp)$/i,
+  /^(server|app|index|main|start|bundle)\.(js|jsx|ts|tsx|mjs|cjs|py|go|rs|rb|php|swift)$/i,
+  /^main\.(go|rs|py|c|cpp|kt|java|swift)$/i,
   /^__main__\.py$/i,
+  /^(?:Program\.cs|Application\.java|Main\.java|Main\.kt|manage\.py|wsgi\.py|asgi\.py|artisan)$/i,
 ];
+
+function isTestFilePath(relativePath) {
+  const filename = path.basename(relativePath || "");
+  return (
+    /(?:^|\/)(?:tests?|__tests__|specs?|fixtures?|mocks?)\//i.test(relativePath || "") ||
+    /\.(?:test|spec|mock)\.[^.\/]+$/i.test(filename)
+  );
+}
+
+function isUtilityPath(relativePath) {
+  return /(?:^|\/)(?:utils?|helpers?|common|shared|constants?|lib)\//i.test(relativePath || "");
+}
 
 // Inferred architectural layer rules based on directory names and roles
 const LAYER_CLASSIFICATION_RULES = [
@@ -181,9 +194,22 @@ function discoverModules(fileEntries) {
     const category = fileEntry.fileCategory || (rawFile.classification && rawFile.classification.fileCategory);
     if (category === "code") mod.metrics.codeFiles++;
 
-    // Check for package root manifests
+    // Check for package root manifests across all supported ecosystems
     const filename = path.basename(relPath).toLowerCase();
-    if (["package.json", "go.mod", "cargo.toml", "pom.xml", "pyproject.toml"].includes(filename)) {
+    if (
+      [
+        "package.json",
+        "go.mod",
+        "cargo.toml",
+        "pom.xml",
+        "pyproject.toml",
+        "composer.json",
+        "build.gradle",
+        "build.gradle.kts",
+        "package.swift",
+      ].includes(filename) ||
+      /\.csproj$/i.test(filename)
+    ) {
       mod.isPackageRoot = true;
       mod.manifest = filename;
     }
@@ -248,7 +274,7 @@ function detectCircularModuleDependencies(adj) {
  * @param {object} [params.callGraph] - Call graph from Step 8
  * @returns {object} Architecture Analysis Section
  */
-function buildRepositoryArchitecture({ files = [], resolvedGraph = null, callGraph = null }) {
+function buildRepositoryArchitecture({ files = [], resolvedGraph = null, callGraph = null, ecosystem = null }) {
   const diagnostics = [];
 
   // 1. Discover Modules
@@ -268,6 +294,7 @@ function buildRepositoryArchitecture({ files = [], resolvedGraph = null, callGra
 
   const edges = (resolvedGraph && resolvedGraph.edges) || [];
   const incomingDepCountPerFile = new Map();
+  const outgoingDepCountPerFile = new Map();
 
   for (const edge of edges) {
     const srcFile = edge.sourceRelativePath;
@@ -275,6 +302,7 @@ function buildRepositoryArchitecture({ files = [], resolvedGraph = null, callGra
 
     if (!moduleMap.has(srcMod)) continue;
     const sourceModuleObj = moduleMap.get(srcMod);
+    if (srcFile) outgoingDepCountPerFile.set(srcFile, (outgoingDepCountPerFile.get(srcFile) || 0) + 1);
 
     // External dependency
     if (edge.isExternal && edge.targetModule) {
@@ -406,6 +434,46 @@ function buildRepositoryArchitecture({ files = [], resolvedGraph = null, callGra
     layerBuckets.get(layerInfo.layer).modules.push(mod.id);
   }
 
+  // Track outgoing calls per file & manifest entry targets for higher-precision entry-point discovery
+  const outgoingCallCountPerFile = new Map();
+  for (const c of (callGraph && (callGraph.edges || callGraph.calls)) || []) {
+    const callerRel = c.sourceRelativePath || c.callerRelativePath || "";
+    if (callerRel) outgoingCallCountPerFile.set(callerRel, (outgoingCallCountPerFile.get(callerRel) || 0) + 1);
+  }
+
+  const manifestEntryTargets = new Set();
+  for (const mf of (ecosystem && Array.isArray(ecosystem.manifests)) ? ecosystem.manifests : []) {
+    const baseDir = path.posix.dirname(mf.relativePath || "");
+    for (const candidate of [...(mf.entryPoints || [])]) {
+      const normalized = path.posix.normalize(baseDir === "." ? candidate : path.posix.join(baseDir, candidate)).replace(/^\.\//, "");
+      manifestEntryTargets.add(normalized);
+    }
+  }
+  for (const fileEntry of files) {
+    const rawFile = fileEntry.envelope || fileEntry;
+    const relPath = fileEntry.relativePath || (rawFile.identity && rawFile.identity.relativePath) || fileEntry.filename || "";
+    if (path.basename(relPath).toLowerCase() === "package.json") {
+      const manifestObj = rawFile.manifest || fileEntry.manifestData || (rawFile.code && rawFile.code.manifest);
+      const rawJsonText = rawFile.code && typeof rawFile.code.rawContent === "string" ? rawFile.code.rawContent : null;
+      let pkg = manifestObj && typeof manifestObj === "object" ? manifestObj : null;
+      if (!pkg && rawJsonText) {
+        try { pkg = JSON.parse(rawJsonText); } catch (_e) { pkg = null; }
+      }
+      if (pkg) {
+        const baseDir = path.posix.dirname(relPath);
+        const candidates = [];
+        if (typeof pkg.main === "string") candidates.push(pkg.main);
+        if (typeof pkg.module === "string") candidates.push(pkg.module);
+        if (typeof pkg.bin === "string") candidates.push(pkg.bin);
+        else if (pkg.bin && typeof pkg.bin === "object") candidates.push(...Object.values(pkg.bin).filter((v) => typeof v === "string"));
+        for (const cPath of candidates) {
+          const joined = path.posix.normalize(baseDir === "." ? cPath : path.posix.join(baseDir, cPath)).replace(/^\.\//, "");
+          manifestEntryTargets.add(joined);
+        }
+      }
+    }
+  }
+
   // 6. Discover Entry Points
   const entryPoints = [];
   for (const fileEntry of files) {
@@ -417,28 +485,55 @@ function buildRepositoryArchitecture({ files = [], resolvedGraph = null, callGra
     let confidence = "medium";
     const evidence = [];
 
+    const isCode = (fileEntry.fileCategory || (rawFile.classification && rawFile.classification.fileCategory)) === "code";
+    const isTest = isTestFilePath(relPath);
+    const isUtil = isUtilityPath(relPath);
+
+    // Explicitly declared entry target in package manifest
+    const normRel = relPath.replace(/^\.\//, "");
+    if (manifestEntryTargets.has(normRel)) {
+      isEntry = true;
+      confidence = "high";
+      evidence.push(`Declared as entry target in package manifest ('${normRel}')`);
+    }
+
     // Check filename pattern
-    if (ENTRY_POINT_PATTERNS.some(p => p.test(filename))) {
+    if (ENTRY_POINT_PATTERNS.some((p) => p.test(filename)) && !isTest) {
       isEntry = true;
       confidence = "high";
       evidence.push(`Filename matches standard entry pattern '${filename}'`);
     }
 
-    // Check if in root with code
-    const isRoot = getModulePathForFile(relPath) === "root";
-    const isCode = (fileEntry.fileCategory || (rawFile.classification && rawFile.classification.fileCategory)) === "code";
-    if (isRoot && isCode && !isEntry) {
+    // Check explicit `main` function symbol or web framework route entrypoint
+    const fileSymbols = (rawFile.symbols) || (rawFile.code && rawFile.code.symbols) || [];
+    const hasMainSymbol = Array.isArray(fileSymbols) && fileSymbols.some((s) => s && s.name === "main" && (s.kind === "function" || s.kind === "method"));
+    const taintList = (rawFile.taintAnalysis) || (rawFile.code && rawFile.code.taintAnalysis) || [];
+    const hasFrameworkEntrypoint = Array.isArray(taintList) && taintList.some(
+      (t) => Array.isArray(t.sources) && t.sources.some((src) => src && (src.type === "http_request" || (src.ruleId && src.ruleId.includes("entrypoint"))))
+    );
+    if (isCode && !isTest && (hasMainSymbol || hasFrameworkEntrypoint)) {
       isEntry = true;
-      confidence = "medium";
-      evidence.push("Root-level code file");
+      confidence = "high";
+      if (hasMainSymbol) evidence.push("Defines a 'main' entry symbol");
+      if (hasFrameworkEntrypoint) evidence.push("Defines a framework HTTP route entrypoint");
     }
 
-    // Check if file has 0 incoming imports but has outgoing dependencies
+    // Check if in root with non-test, non-utility application code
+    const isRoot = getModulePathForFile(relPath) === "root";
+    if (isRoot && isCode && !isTest && !isUtil && !isEntry) {
+      isEntry = true;
+      confidence = "medium";
+      evidence.push("Root-level application code file");
+    }
+
+    // Unimported file fallback ONLY when the file actively orchestrates outgoing dependencies or calls
     const incomingCount = incomingDepCountPerFile.get(relPath) || 0;
-    if (incomingCount === 0 && isCode && !isEntry) {
+    const outgoingDeps = outgoingDepCountPerFile.get(relPath) || 0;
+    const outgoingCalls = outgoingCallCountPerFile.get(relPath) || 0;
+    if (incomingCount === 0 && isCode && !isTest && !isUtil && !isEntry && (outgoingDeps > 0 || outgoingCalls > 0)) {
       isEntry = true;
       confidence = "low";
-      evidence.push("File is not imported by any other repository file");
+      evidence.push("File has 0 incoming imports and orchestrates outgoing calls or dependencies");
     }
 
     if (isEntry) {

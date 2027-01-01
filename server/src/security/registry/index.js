@@ -198,7 +198,11 @@ class SecurityRegistry {
 
       if (importContext && rule.match.modules.length > 0) {
         const bareBinding = !receiver && importContext.named.get(calleeName);
-        if (bareBinding && rule.match.modules.includes(bareBinding.module) && rule.match.callees.includes(bareBinding.imported)) {
+        if (
+          bareBinding &&
+          rule.match.modules.includes(bareBinding.module) &&
+          (rule.match.callees.includes(bareBinding.imported) || bareBinding.imported === "default")
+        ) {
           return rule;
         }
         const nsBinding = receiver && importContext.namespaces.get(receiver);
@@ -208,6 +212,17 @@ class SecurityRegistry {
       }
 
       if (!rule.match.callees.includes(calleeName) && !rule.match.callees.includes(fullName)) continue;
+
+      if (rule.id === "rs.sanitizer.parse") {
+        if (!receiver || (Array.isArray(callInfo.args) && callInfo.args.length > 0)) continue;
+        if (callInfo.typeArgsText) {
+          const cleanTypeArg = String(callInfo.typeArgsText).replace(/[::<>()\s]/g, "");
+          if (!/^(?:i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|bool)$/.test(cleanTypeArg)) {
+            continue;
+          }
+        }
+        return rule;
+      }
 
       if (!receiver && rule.match.allowBareCall) {
         return rule;

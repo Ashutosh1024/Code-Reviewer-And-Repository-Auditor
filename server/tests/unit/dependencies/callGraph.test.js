@@ -1400,6 +1400,249 @@ function consumeShadowReturns(values) {
     }
   });
 
+  // --- 14. PHASE 2 TASK 2.2 CALL GRAPH ACCURACY REGRESSIONS ---
+  const collisionCode = `
+export class Logger {
+  save() { return 2; }
+}
+export function makeObj() {
+  return { Logger: () => ({}) };
+}
+export function runCollisionChecks() {
+  save();
+  const x = makeObj().Logger();
+  x.save();
+}
+`;
+  const t22CollisionEnv = await analyzeCode({
+    filename: "collision.js",
+    extension: ".js",
+    content: collisionCode,
+    relativePath: "src/t22/collision.js",
+  });
+  const t22CoreTsEnv = await analyzeCode({
+    filename: "core.ts",
+    extension: ".ts",
+    content: `export class Account { ping() { return 1; } }\nexport function rawMakeAccount() { return new Account(); }\n`,
+    relativePath: "src/t22/core.ts",
+  });
+  const t22BarrelTsEnv = await analyzeCode({
+    filename: "barrel.ts",
+    extension: ".ts",
+    content: `export { rawMakeAccount as makeAccount, Account } from "./core";\n`,
+    relativePath: "src/t22/barrel.ts",
+  });
+  const t22NsConsumerEnv = await analyzeCode({
+    filename: "nsConsumer.ts",
+    extension: ".ts",
+    content: `import * as ns from "./barrel";\nimport { Logger } from "./collision";\nexport function consumeNs() {\n  ns.makeAccount().ping();\n  return ns.save;\n}\nexport function callNsSave() {\n  return Logger;\n}\n`,
+    relativePath: "src/t22/nsConsumer.ts",
+  });
+  const t22CjsHintsEnv = await analyzeCode({
+    filename: "cjsFactory.js",
+    extension: ".js",
+    content: `class Maker { make() { return 1; } }\nexports.handler = () => {\n  const m = new Maker();\n  return m;\n};\nfunction runSelf() {\n  exports.handler().make();\n}\n`,
+    relativePath: "src/t22/cjsFactory.js",
+  });
+  const t22CjsCallerEnv = await analyzeCode({
+    filename: "cjsCaller.js",
+    extension: ".js",
+    content: `const c = require("./cjsFactory");\nfunction callCjs() {\n  return c.handler().make();\n}\n`,
+    relativePath: "src/t22/cjsCaller.js",
+  });
+  const t22AnonDefEnv = await analyzeCode({
+    filename: "anonDefault.js",
+    extension: ".js",
+    content: `export default function() { return 99; }\n`,
+    relativePath: "src/t22/anonDefault.js",
+  });
+  const t22AnonCallerEnv = await analyzeCode({
+    filename: "anonCaller.js",
+    extension: ".js",
+    content: `import fn from "./anonDefault";\nfn();\n`,
+    relativePath: "src/t22/anonCaller.js",
+  });
+  const t22DupDirA = await analyzeCode({
+    filename: "shared.js",
+    extension: ".js",
+    content: `export function getTag() { return "A"; }\n`,
+    relativePath: "src/t22/dirA/shared.js",
+  });
+  const t22DupDirB = await analyzeCode({
+    filename: "shared.js",
+    extension: ".js",
+    content: `export function getTag() { return "B"; }\n`,
+    relativePath: "src/t22/dirB/shared.js",
+  });
+  const t22DupCaller = await analyzeCode({
+    filename: "useShared.js",
+    extension: ".js",
+    content: `import { getTag } from "./dirB/shared";\nexport function runTag() { return getTag(); }\n`,
+    relativePath: "src/t22/useShared.js",
+  });
+
+  const t22Idx = buildRepositoryIndex({
+    repositoryId: "task22-cg-regressions",
+    files: [
+      t22CollisionEnv,
+      t22CoreTsEnv,
+      t22BarrelTsEnv,
+      t22NsConsumerEnv,
+      t22CjsHintsEnv,
+      t22CjsCallerEnv,
+      t22AnonDefEnv,
+      t22AnonCallerEnv,
+      t22DupDirA,
+      t22DupDirB,
+      t22DupCaller,
+    ],
+  });
+
+  it("14.1 Free-function call save() and non-constructor makeObj().Logger() do not falsely bind to Logger/Logger.save", () => {
+    const freeSave = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/collision.js" && !e.isMemberCall && e.calleeName === "save"
+    );
+    assert(freeSave && freeSave.status === "unresolved" && freeSave.calleeSymbolId === null);
+
+    const memberXSave = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/collision.js" && e.receiver === "x" && e.calleeName === "save"
+    );
+    assert(memberXSave && memberXSave.status === "unresolved" && memberXSave.calleeSymbolId === null);
+  });
+
+  it("14.2 Namespace calls through barrel re-exports resolve function and chained method", () => {
+    const nsCall = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/nsConsumer.ts" && e.receiver === "ns" && e.calleeName === "makeAccount"
+    );
+    assert(nsCall && nsCall.status === "resolved" && nsCall.targetRelativePath === "src/t22/core.ts");
+    const pingCall = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/nsConsumer.ts" && e.calleeName === "ping"
+    );
+    assert(pingCall && pingCall.status === "resolved" && pingCall.calleeSymbolId.includes("Account.ping"));
+  });
+
+  it("14.3 exports.handler = () => ... keys hints under handler for both cross-file and self-export chains", () => {
+    const cjsChain = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/cjsCaller.js" && e.calleeName === "make"
+    );
+    assert(cjsChain && cjsChain.status === "resolved" && cjsChain.calleeSymbolId.includes("Maker.make"));
+
+    const selfChain = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/cjsFactory.js" && e.calleeName === "make"
+    );
+    assert(selfChain && selfChain.status === "resolved" && selfChain.calleeSymbolId.includes("Maker.make"));
+  });
+
+  it("14.4 Anonymous export default function() resolves cross-file default call and duplicate-basename scoping holds", () => {
+    const anonCall = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/anonCaller.js" && e.calleeName === "fn"
+    );
+    assert(anonCall && anonCall.status === "resolved" && anonCall.calleeSymbolId.includes("function:default"));
+
+    const dupCall = t22Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t22/useShared.js" && e.calleeName === "getTag"
+    );
+    assert(dupCall && dupCall.status === "resolved" && dupCall.targetRelativePath === "src/t22/dirB/shared.js");
+  });
+
+  // --- 15. PHASE 2 TASK 2.3 OBJECT-ORIENTED & RECEIVER REGRESSIONS ---
+  const baseAbsTsEnv = await analyzeCode({
+    filename: "baseEntity.ts",
+    extension: ".ts",
+    content: `export abstract class BaseEntity {\n  greet() { return "base"; }\n  overrideMe() { return "base"; }\n}\n`,
+    relativePath: "src/t23/baseEntity.ts",
+  });
+  const childTsEnv = await analyzeCode({
+    filename: "adminUser.ts",
+    extension: ".ts",
+    content: `
+import { BaseEntity } from "./baseEntity";
+export class UserRepo {
+  find() { return []; }
+}
+export class AuditRepo {
+  write() { return true; }
+}
+export class AdminUser extends BaseEntity {
+  private repo: UserRepo;
+  constructor(repo: UserRepo, private audit: AuditRepo) {
+    this.repo = repo;
+  }
+  overrideMe() { return "admin"; }
+  run(b: any) {
+    const a = this.greet();
+    const bRet = super.overrideMe();
+    const c = this.overrideMe();
+    const r = this.repo.find();
+    const au = this.audit.write();
+    if (true) {
+      const b = new UserRepo();
+      b.find();
+    }
+    b.find();
+    return [a, bRet, c, r, au];
+  }
+}
+export function outsideInherited(u: AdminUser) {
+  return u.greet();
+}
+`,
+    relativePath: "src/t23/adminUser.ts",
+  });
+  const t23Idx = buildRepositoryIndex({
+    repositoryId: "task23-oo-regressions",
+    files: [baseAbsTsEnv, childTsEnv],
+  });
+
+  it("15.1 TS abstract class inheritance resolves this.greet(), super.overrideMe(), overridden this.overrideMe(), and parameter u.greet()", () => {
+    const abstractCls = t23Idx.symbols.items.find(
+      (s) => s.relativePath === "src/t23/baseEntity.ts" && s.kind === "class" && s.name === "BaseEntity"
+    );
+    const adminCls = t23Idx.symbols.items.find(
+      (s) => s.relativePath === "src/t23/adminUser.ts" && s.kind === "class" && s.name === "AdminUser"
+    );
+    assert(abstractCls && adminCls && adminCls.extends === "BaseEntity");
+
+    const thisGreet = t23Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.callerName === "AdminUser.run" && e.receiver === "this" && e.calleeName === "greet"
+    );
+    assert(thisGreet && thisGreet.status === "resolved" && thisGreet.calleeSymbolId.includes("BaseEntity.greet"));
+
+    const superOver = t23Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.callerName === "AdminUser.run" && e.receiver === "super" && e.calleeName === "overrideMe"
+    );
+    assert(superOver && superOver.status === "resolved" && superOver.calleeSymbolId.includes("BaseEntity.overrideMe"));
+
+    const thisOver = t23Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.callerName === "AdminUser.run" && e.receiver === "this" && e.calleeName === "overrideMe"
+    );
+    assert(thisOver && thisOver.status === "resolved" && thisOver.calleeSymbolId.includes("AdminUser.overrideMe"));
+
+    const paramGreet = t23Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.callerName === "outsideInherited" && e.calleeName === "greet"
+    );
+    assert(paramGreet && paramGreet.status === "resolved" && paramGreet.calleeSymbolId.includes("BaseEntity.greet"));
+  });
+
+  it("15.2 TS constructor parameter assignment to this.repo & parameter property resolve while nested block const b does not leak", () => {
+    const repoFind = t23Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.receiver === "this.repo" && e.calleeName === "find"
+    );
+    assert(repoFind && repoFind.status === "resolved" && repoFind.calleeSymbolId.includes("UserRepo.find"));
+
+    const auditWrite = t23Idx.callGraph.edges.find(
+      (e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.receiver === "this.audit" && e.calleeName === "write"
+    );
+    assert(auditWrite && auditWrite.status === "resolved" && auditWrite.calleeSymbolId.includes("AuditRepo.write"));
+
+    const bFindEdges = t23Idx.callGraph.edges
+      .filter((e) => e.sourceRelativePath === "src/t23/adminUser.ts" && e.callerName === "AdminUser.run" && e.receiver === "b" && e.calleeName === "find")
+      .sort((a, b) => a.line - b.line);
+    assert.strictEqual(bFindEdges.length, 2);
+    assert.strictEqual(bFindEdges[0].status, "resolved", "Inner block const b = new UserRepo() resolves b.find()");
+    assert.strictEqual(bFindEdges[1].status, "unresolved", "Block-scoped const b must not leak to outer untyped param b");
+  });
+
   finish("=== STEP 8 TESTS COMPLETE");
 }
 

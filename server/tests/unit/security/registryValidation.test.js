@@ -103,6 +103,70 @@ async function main() {
     assert.ok(legacy.sinkPatterns.some((s) => s.cwe === "CWE-89"));
   });
 
+  runTest("Hardened sanitizers block bare false-positive helpers and allow verified/default imports", () => {
+    const reg = createSecurityRegistry();
+    // Unimported bare `escape` / `floor` / `filepath.Clean` / `realpath` / Rust `.parse::<String>()` must NOT sanitize
+    assert.strictEqual(
+      reg.matchSanitizerCall("javascript", { calleeName: "escape", fullName: "escape", receiver: null, args: [{}], rawArgs: [{}] }),
+      null
+    );
+    assert.strictEqual(
+      reg.matchSanitizerCall("javascript", { calleeName: "floor", fullName: "floor", receiver: null, args: [{}], rawArgs: [{}] }),
+      null
+    );
+    assert.ok(
+      reg.matchSanitizerCall("javascript", { calleeName: "floor", fullName: "Math.floor", receiver: "Math", args: [{}], rawArgs: [{}] })
+    );
+    assert.strictEqual(
+      reg.matchSanitizerCall("go", { calleeName: "Clean", fullName: "filepath.Clean", receiver: "filepath", args: [{}], rawArgs: [{}] }),
+      null
+    );
+    assert.ok(
+      reg.matchSanitizerCall("go", { calleeName: "Base", fullName: "filepath.Base", receiver: "filepath", args: [{}], rawArgs: [{}] })
+    );
+    assert.strictEqual(
+      reg.matchSanitizerCall("php", { calleeName: "realpath", fullName: "realpath", receiver: null, args: [{}], rawArgs: [{}] }),
+      null
+    );
+    assert.strictEqual(
+      reg.matchSanitizerCall("python", { calleeName: "escape", fullName: "escape", receiver: null, args: [{}], rawArgs: [{}] }),
+      null
+    );
+    assert.ok(
+      reg.matchSanitizerCall("python", { calleeName: "escape", fullName: "html.escape", receiver: "html", args: [{}], rawArgs: [{}] })
+    );
+    assert.strictEqual(
+      reg.matchSanitizerCall("rust", {
+        calleeName: "parse",
+        fullName: "raw.parse",
+        receiver: "raw",
+        typeArgsText: "::<String>",
+        args: [],
+        rawArgs: [],
+      }),
+      null
+    );
+    assert.ok(
+      reg.matchSanitizerCall("rust", {
+        calleeName: "parse",
+        fullName: "raw.parse",
+        receiver: "raw",
+        typeArgsText: "::<i32>",
+        args: [],
+        rawArgs: [],
+      })
+    );
+    // Default import `import esc from "escape-html"; esc(x)` matches
+    const defImportCtx = { named: new Map([["esc", { module: "escape-html", imported: "default" }]]), namespaces: new Map() };
+    assert.ok(
+      reg.matchSanitizerCall(
+        "javascript",
+        { calleeName: "esc", fullName: "esc", receiver: null, args: [{}], rawArgs: [{}] },
+        { importContext: defImportCtx }
+      )
+    );
+  });
+
   finish();
 }
 

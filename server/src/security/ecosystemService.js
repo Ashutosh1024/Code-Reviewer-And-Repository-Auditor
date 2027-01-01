@@ -305,27 +305,41 @@ function buildEcosystemMetadata({ files = [] } = {}) {
         matchedPkg = p;
         break;
       }
-      // Also support Java/C# package prefix matching against group/namespace (including shared 2-segment org family e.g. org.springframework.*)
+      // Java/Kotlin package prefix matching with strict group dot boundary (never broad 2-segment org families like `org.apache.`)
       if ((langKey === "java" || langKey === "kotlin") && p.name.includes(":")) {
         const [grp] = p.name.split(":");
         const grpLower = grp.toLowerCase();
         const modLowerSpec = moduleSpec.toLowerCase();
-        if (modLowerSpec.startsWith(grpLower)) {
+        if (grpLower && (modLowerSpec === grpLower || modLowerSpec.startsWith(`${grpLower}.`))) {
           matchedPkg = p;
           break;
         }
-        const grpParts = grpLower.split(".");
-        if (grpParts.length >= 2) {
-          const familyPrefix = `${grpParts[0]}.${grpParts[1]}.`;
-          if (modLowerSpec.startsWith(familyPrefix)) {
-            matchedPkg = p;
-            break;
-          }
+      }
+      // C# package matching requires exact name or dot-separated sub-namespace
+      if (langKey === "c_sharp") {
+        const pkgLower = p.name.toLowerCase();
+        const modLowerSpec = moduleSpec.toLowerCase();
+        if (modLowerSpec === pkgLower || modLowerSpec.startsWith(`${pkgLower}.`)) {
+          matchedPkg = p;
+          break;
         }
       }
-      if (langKey === "c_sharp" && moduleSpec.toLowerCase().startsWith(p.name.toLowerCase())) {
-        matchedPkg = p;
-        break;
+      // C/C++ header path matching against declared vcpkg/conan package name (e.g. openssl -> openssl/ssl.h, zlib -> zlib.h)
+      if (langKey === "c" || langKey === "cpp") {
+        const pNorm = canonicalPackageName(p.name, p.ecosystem);
+        const modClean = moduleSpec.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+        if (
+          pNorm &&
+          (modClean === pNorm ||
+            modClean.startsWith(`${pNorm}/`) ||
+            modClean === `${pNorm}.h` ||
+            modClean === `${pNorm}.hpp` ||
+            modClean === `${pNorm}.hh` ||
+            modClean === `${pNorm}.hxx`)
+        ) {
+          matchedPkg = p;
+          break;
+        }
       }
     }
 

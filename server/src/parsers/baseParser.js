@@ -165,29 +165,47 @@ function extractCDeclaratorInfo(declaratorNode) {
 }
 
 /**
+ * Extracts receiver variable name and struct/type name from a Go method_declaration node,
+ * supporting pointer (*User) and generic (Stack[T]) receivers.
+ *
+ * @param {any} methodNode
+ * @returns {{ varName: string | null, typeName: string | null }}
+ */
+function extractGoReceiverInfo(methodNode) {
+  if (!methodNode) return { varName: null, typeName: null };
+  const receiverList = methodNode.childForFieldName("receiver") || methodNode.namedChild(0);
+  if (!receiverList || receiverList.type !== "parameter_list") {
+    return { varName: null, typeName: null };
+  }
+
+  for (let i = 0; i < receiverList.namedChildCount; i++) {
+    const paramDecl = receiverList.namedChild(i);
+    if (paramDecl.type === "parameter_declaration") {
+      const nameNode = paramDecl.childForFieldName("name") ||
+        (paramDecl.namedChildCount > 1 && paramDecl.namedChild(0)?.type === "identifier" ? paramDecl.namedChild(0) : null);
+      let typeNode = paramDecl.childForFieldName("type") || paramDecl.namedChild(paramDecl.namedChildCount - 1);
+      if (typeNode && typeNode.type === "pointer_type") {
+        typeNode = typeNode.namedChild(0);
+      }
+      if (typeNode && (typeNode.type === "generic_type" || typeNode.type === "type_instantiation_expression")) {
+        typeNode = typeNode.childForFieldName("type") || typeNode.namedChild(0);
+      }
+      if (typeNode && (typeNode.type === "type_identifier" || typeNode.type === "identifier")) {
+        return { varName: nameNode ? nameNode.text : null, typeName: typeNode.text };
+      }
+    }
+  }
+  return { varName: null, typeName: null };
+}
+
+/**
  * Extracts the receiver struct/type name from a Go method_declaration node.
  *
  * @param {any} methodNode
  * @returns {string | null}
  */
 function extractGoReceiverType(methodNode) {
-  if (!methodNode) return null;
-  const receiverList = methodNode.childForFieldName("receiver") || methodNode.namedChild(0);
-  if (!receiverList || receiverList.type !== "parameter_list") return null;
-
-  for (let i = 0; i < receiverList.namedChildCount; i++) {
-    const paramDecl = receiverList.namedChild(i);
-    if (paramDecl.type === "parameter_declaration") {
-      let typeNode = paramDecl.childForFieldName("type") || paramDecl.namedChild(paramDecl.namedChildCount - 1);
-      if (typeNode && typeNode.type === "pointer_type") {
-        typeNode = typeNode.namedChild(0);
-      }
-      if (typeNode && (typeNode.type === "type_identifier" || typeNode.type === "identifier")) {
-        return typeNode.text;
-      }
-    }
-  }
-  return null;
+  return extractGoReceiverInfo(methodNode).typeName;
 }
 
 module.exports = {
@@ -196,5 +214,6 @@ module.exports = {
   createEmptyStructure,
   createSymbolId,
   extractCDeclaratorInfo,
+  extractGoReceiverInfo,
   extractGoReceiverType,
 };
