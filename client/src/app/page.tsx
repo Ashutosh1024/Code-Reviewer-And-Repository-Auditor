@@ -40,22 +40,22 @@ export default function Home() {
     <div className="min-h-screen bg-zinc-50 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100 flex flex-col justify-between">
       {/* Navigation Header */}
       <header className="border-b border-zinc-200 bg-white/80 backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/80 sticky top-0 z-50">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-white font-mono font-bold shadow-sm shadow-blue-500/20">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3 sm:gap-4 sm:px-6 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-600 font-mono text-sm font-bold text-white shadow-sm shadow-blue-500/20 sm:h-10 sm:w-10 sm:text-base">
               &lt;/&gt;
             </div>
-            <div>
-              <span className="text-lg font-bold tracking-tight">AuditorAI</span>
+            <div className="truncate">
+              <span className="text-base font-bold tracking-tight sm:text-lg">AuditorAI</span>
               <span className="hidden sm:inline-block ml-2 text-xs px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 font-medium">
                 Repo Auditor
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-4">
             {/* Backend Connection Status Badge */}
-            <div className="flex items-center gap-2 rounded-full border border-zinc-200 bg-white/70 px-3 py-1 text-xs font-medium dark:border-zinc-800 dark:bg-zinc-900/70">
+            <div className="flex items-center gap-1.5 sm:gap-2 rounded-full border border-zinc-200 bg-white/70 px-2.5 py-1 text-xs font-medium whitespace-nowrap dark:border-zinc-800 dark:bg-zinc-900/70 sm:px-3">
               <span
                 className={`h-2 w-2 rounded-full ${
                   backendStatus === "connected"
@@ -66,7 +66,7 @@ export default function Home() {
                 }`}
               />
               <span className="text-zinc-600 dark:text-zinc-300">
-                Backend:{" "}
+                <span className="hidden sm:inline">Backend: </span>
                 <span
                   className={
                     backendStatus === "connected"
@@ -85,16 +85,19 @@ export default function Home() {
               </span>
             </div>
 
-            <nav className="flex items-center gap-4 text-sm font-medium">
+            <nav className="flex items-center gap-3 sm:gap-4 text-sm font-medium">
               <a
                 href="#features"
-                className="text-zinc-600 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                className="hidden sm:inline-block text-zinc-600 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
               >
                 Features
               </a>
-              <button className="rounded-lg bg-zinc-900 px-4 py-2 text-white transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200">
+              <a
+                href="#upload-section"
+                className="whitespace-nowrap rounded-lg bg-zinc-900 px-3 py-1.5 text-white transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 sm:px-4 sm:py-2"
+              >
                 Get Started
-              </button>
+              </a>
             </nav>
           </div>
         </div>
@@ -102,39 +105,48 @@ export default function Home() {
 
       {/* Hero Section */}
       <main className="flex-1">
-        <section className="relative overflow-hidden py-20 px-6 sm:py-28 lg:px-8">
+        <section className="relative overflow-hidden py-14 px-6 sm:py-20 lg:px-8">
           <div className="mx-auto max-w-4xl text-center">
-            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-xs font-semibold text-zinc-700 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 mb-6">
-              <span className="inline-block h-2 w-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              AI-Powered Code Reviewer & Repository Auditor
+            <div className="inline-flex items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-xs font-medium text-zinc-700 shadow-xs dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 mb-5">
+              <span className="inline-block h-2 w-2 rounded-full bg-emerald-500"></span>
+              Deterministic Code Reviewer &amp; Repository Auditor
             </div>
-            <h1 className="text-4xl font-extrabold tracking-tight sm:text-6xl text-zinc-900 dark:text-zinc-50">
-              Elevate Code Quality & Security with{" "}
-              <span className="text-blue-600 dark:text-blue-400">Intelligent Audits</span>
+            <h1 className="text-3xl font-extrabold tracking-tight sm:text-5xl text-zinc-900 dark:text-zinc-50 leading-tight">
+              Elevate Code Quality &amp; Security with{" "}
+              <span className="text-blue-600 dark:text-blue-400">Repository Intelligence</span>
             </h1>
-            <p className="mt-6 text-lg leading-8 text-zinc-600 dark:text-zinc-400 max-w-2xl mx-auto">
-              Automated, repository-wide intelligence that scans your code for architectural patterns,
-              security vulnerabilities, and maintainability issues before they reach production.
+            <p className="mt-5 text-base sm:text-lg leading-7 text-zinc-600 dark:text-zinc-400 max-w-2xl mx-auto">
+              Upload multi-file repositories to inspect dependency topology, call/control/data flows,
+              security taint paths, architecture health, and change impact in one structured workspace.
             </p>
-            <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
+            <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-3.5">
               <a
                 href="#upload-section"
-                className="w-full sm:w-auto rounded-xl bg-blue-600 px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-blue-500/25 transition hover:bg-blue-500 inline-flex items-center justify-center"
+                className="w-full sm:w-auto rounded-xl bg-blue-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-500 inline-flex items-center justify-center"
               >
-                Audit Repository
+                Upload &amp; Audit Repository
               </a>
               <a
                 href="#features"
-                className="w-full sm:w-auto rounded-xl border border-zinc-300 bg-white px-6 py-3.5 text-sm font-semibold text-zinc-800 shadow-sm transition hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                className="w-full sm:w-auto rounded-xl border border-zinc-300 bg-white px-6 py-3 text-sm font-semibold text-zinc-800 shadow-xs transition hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
               >
-                Learn More
+                Explore Capabilities
               </a>
+            </div>
+            <div className="mt-8 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-zinc-500 dark:text-zinc-400">
+              <span>1. Upload Files</span>
+              <span aria-hidden="true">/</span>
+              <span>2. Run Repository Audit</span>
+              <span aria-hidden="true">/</span>
+              <span>3. Inspect Findings &amp; Graphs</span>
+              <span aria-hidden="true">/</span>
+              <span>4. Jump to Source Lines</span>
             </div>
           </div>
         </section>
 
         {/* Upload Repository Files Section */}
-        <FileUploader />
+        <FileUploader backendConnected={backendStatus !== "disconnected"} />
 
         {/* Feature Cards Section */}
         <section id="features" className="py-16 px-6 lg:px-8 max-w-7xl mx-auto">

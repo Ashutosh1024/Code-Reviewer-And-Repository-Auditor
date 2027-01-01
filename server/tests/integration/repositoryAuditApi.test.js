@@ -311,6 +311,116 @@ export function handleRequest(req: any, db: any) {
       assert.strictEqual(found[0].relativePath, "src/a.js");
       assert.strictEqual(found[1].relativePath, "src/z.js");
     });
+
+    // 6. Live HTTP Change Impact endpoint (POST /api/audit/impact)
+    await test("POST /api/audit/impact analyzes file, symbol, and module change impact and validates bad inputs", async () => {
+      const impactBatch = await uploadFixtureBatch(baseUrl, "impact-api-repo", [
+        {
+          rel: "src/models/user.ts",
+          content: "export function findUser(id: string) { return { id }; }\n",
+        },
+        {
+          rel: "src/services/userService.ts",
+          content: "import { findUser } from '../models/user';\nexport function loadUser(id: string) { return findUser(id); }\n",
+        },
+        {
+          rel: "src/controllers/userController.ts",
+          content: "import { loadUser } from '../services/userService';\nexport function handleGet(id: string) { return loadUser(id); }\n",
+        },
+      ]);
+
+      impactBatch.files.forEach((f) => createdFiles.push(f.savedAs));
+
+      const impactRes = await fetch(`${baseUrl}/api/audit/impact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          batchId: impactBatch.batchId,
+          repositoryId: impactBatch.repositoryId,
+          fileIds: impactBatch.files.map((f) => f.savedAs),
+          changes: {
+            files: ["src/models/user.ts"],
+            symbols: ["findUser"],
+            modules: ["src/models"],
+          },
+        }),
+      });
+
+      assert.strictEqual(impactRes.status, 200, "Expected 200 OK from POST /api/audit/impact");
+      const impactBody = await impactRes.json();
+      assert.strictEqual(impactBody.success, true);
+
+      const { impact } = impactBody;
+      assert.strictEqual(impact.schemaVersion, "1.0.0");
+      assert.ok(impact.impactId && impact.impactId.startsWith("impact-"));
+      assert.strictEqual(impact.repository.id, "impact-api-repo");
+      assert.strictEqual(impact.summary.totalAffectedFiles, 2);
+      assert.strictEqual(impact.summary.totalAffectedSymbols, 2);
+      assert.strictEqual(impact.summary.totalAffectedModules, 2);
+      assert.ok(["medium", "high", "critical"].includes(impact.summary.blastRadius));
+
+      const affectedPaths = impact.affectedFiles.map((f) => f.relativePath);
+      assert.ok(affectedPaths.includes("src/services/userService.ts"));
+      assert.ok(affectedPaths.includes("src/controllers/userController.ts"));
+
+      const affectedSyms = impact.affectedSymbols.map((s) => s.symbolName);
+      assert.ok(affectedSyms.includes("loadUser"));
+      assert.ok(affectedSyms.includes("handleGet"));
+
+      // Accepts savedAs fileId in changes.files cleanly
+      const modelSavedAs = impactBatch.files.find((f) => f.relativePath === "src/models/user.ts").savedAs;
+      const byFileIdRes = await fetch(`${baseUrl}/api/audit/impact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          batchId: impactBatch.batchId,
+          changes: { files: [modelSavedAs] },
+        }),
+      });
+      assert.strictEqual(byFileIdRes.status, 200);
+      const byFileIdJson = await byFileIdRes.json();
+      assert.strictEqual(byFileIdJson.impact.summary.totalAffectedFiles, 2);
+
+      // Rejects missing changes object and empty changes arrays
+      const missingChangesRes = await fetch(`${baseUrl}/api/audit/impact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId: impactBatch.batchId }),
+      });
+      assert.strictEqual(missingChangesRes.status, 400);
+
+      const emptyChangesRes = await fetch(`${baseUrl}/api/audit/impact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          batchId: impactBatch.batchId,
+          changes: { files: [], symbols: [], modules: [] },
+        }),
+      });
+      assert.strictEqual(emptyChangesRes.status, 400);
+
+      const badDepthRes = await fetch(`${baseUrl}/api/audit/impact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          batchId: impactBatch.batchId,
+          changes: { files: ["src/models/user.ts"] },
+          maxDepth: 0,
+        }),
+      });
+      assert.strictEqual(badDepthRes.status, 400);
+
+      // Unknown batch returns 404
+      const unknownImpactRes = await fetch(`${baseUrl}/api/audit/impact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          batchId: "non-existent-impact-batch",
+          changes: { files: ["src/models/user.ts"] },
+        }),
+      });
+      assert.strictEqual(unknownImpactRes.status, 404);
+    });
   } finally {
     serverProc.kill();
     for (const savedAs of createdFiles) {

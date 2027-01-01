@@ -32,8 +32,21 @@ export const API_ENDPOINTS = {
   health: "/api/health",
   upload: "/api/upload",
   audit: "/api/audit",
+  impact: "/api/audit/impact",
   fileContent: (savedAs: string) =>
     `/api/upload/${encodeURIComponent(savedAs)}/content`,
   fileAnalysis: (savedAs: string) =>
     `/api/upload/${encodeURIComponent(savedAs)}/analysis`,
 } as const;
+
+/**
+ * Safely parses a JSON HTTP response without throwing uncaught SyntaxError
+ * when a server or proxy returns non-JSON error markup (e.g. HTML 502/500).
+ */
+export async function safeParseJson<T>(res: Response): Promise<T | null> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}

@@ -147,26 +147,13 @@ function toSerializableRepositoryIndex(repoIndex) {
   };
 }
 
-/**
- * Orchestrates a repository-wide static, taint, dependency, call-graph, and architecture audit
- * across previously uploaded files matching batchId, repositoryId, or validated fileIds.
- *
- * @param {object} params
- * @param {string} [params.batchId]
- * @param {string} [params.repositoryId]
- * @param {string[]} [params.fileIds]
- * @param {string} [params.repositoryName]
- * @returns {Promise<object>} JSON-serializable Repository Audit Report
- */
-async function runRepositoryAudit({
+async function prepareUploadedRepositoryIndex({
   batchId = null,
   repositoryId = null,
   fileIds = null,
   repositoryName = null,
   baselineFingerprints = null,
 } = {}) {
-  const startedAt = Date.now();
-
   const fileDescriptors = await findUploadedFiles({ batchId, repositoryId, fileIds });
   if (!fileDescriptors || fileDescriptors.length === 0) {
     throw new AuditError(
@@ -219,6 +206,51 @@ async function runRepositoryAudit({
     repositoryId: resolvedRepositoryId,
     name: resolvedName,
     files: envelopes,
+    baselineFingerprints,
+  });
+
+  return {
+    resolvedRepositoryId,
+    resolvedBatchId,
+    resolvedName,
+    envelopes,
+    fileErrors,
+    rawRepoIndex,
+  };
+}
+
+/**
+ * Orchestrates a repository-wide static, taint, dependency, call-graph, and architecture audit
+ * across previously uploaded files matching batchId, repositoryId, or validated fileIds.
+ *
+ * @param {object} params
+ * @param {string} [params.batchId]
+ * @param {string} [params.repositoryId]
+ * @param {string[]} [params.fileIds]
+ * @param {string} [params.repositoryName]
+ * @returns {Promise<object>} JSON-serializable Repository Audit Report
+ */
+async function runRepositoryAudit({
+  batchId = null,
+  repositoryId = null,
+  fileIds = null,
+  repositoryName = null,
+  baselineFingerprints = null,
+} = {}) {
+  const startedAt = Date.now();
+
+  const {
+    resolvedRepositoryId,
+    resolvedBatchId,
+    resolvedName,
+    envelopes,
+    fileErrors,
+    rawRepoIndex,
+  } = await prepareUploadedRepositoryIndex({
+    batchId,
+    repositoryId,
+    fileIds,
+    repositoryName,
     baselineFingerprints,
   });
 
@@ -355,8 +387,127 @@ async function runRepositoryAudit({
   };
 }
 
+function normalizeStringArrayField(value, fieldName) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new AuditError(
+      `changes.${fieldName} must be an array of strings when provided.`,
+      "INVALID_CHANGE_SELECTION",
+      400
+    );
+  }
+  const normalized = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new AuditError(
+        `Every entry in changes.${fieldName} must be a non-empty string.`,
+        "INVALID_CHANGE_SELECTION",
+        400
+      );
+    }
+    normalized.push(item.trim());
+  }
+  return normalized;
+}
+
+/**
+ * Computes repository-wide change impact analysis for uploaded files using
+ * the existing `repositoryIndexer.buildRepositoryIndex().changeImpact.analyzeImpact()`.
+ *
+ * @param {object} params
+ * @returns {Promise<object>} JSON-serializable Change Impact report
+ */
+async function runChangeImpactAnalysis({
+  batchId = null,
+  repositoryId = null,
+  fileIds = null,
+  repositoryName = null,
+  changes = null,
+  maxDepth = 10,
+} = {}) {
+  if (!changes || typeof changes !== "object" || Array.isArray(changes)) {
+    throw new AuditError(
+      "changes must be a JSON object with files, symbols, or modules arrays.",
+      "INVALID_CHANGE_SELECTION",
+      400
+    );
+  }
+
+  const changedFilesInput = normalizeStringArrayField(changes.files, "files");
+  const changedSymbols = normalizeStringArrayField(changes.symbols, "symbols");
+  const changedModules = normalizeStringArrayField(changes.modules, "modules");
+
+  if (changedFilesInput.length === 0 && changedSymbols.length === 0 && changedModules.length === 0) {
+    throw new AuditError(
+      "At least one non-empty entry in changes.files, changes.symbols, or changes.modules is required.",
+      "INVALID_CHANGE_SELECTION",
+      400
+    );
+  }
+
+  const parsedDepth = maxDepth === undefined || maxDepth === null ? 10 : maxDepth;
+  if (!Number.isInteger(parsedDepth) || parsedDepth < 1 || parsedDepth > 50) {
+    throw new AuditError(
+      "maxDepth must be an integer between 1 and 50.",
+      "INVALID_CHANGE_SELECTION",
+      400
+    );
+  }
+
+  const startedAt = Date.now();
+  const {
+    resolvedRepositoryId,
+    resolvedBatchId,
+    resolvedName,
+    envelopes,
+    fileErrors,
+    rawRepoIndex,
+  } = await prepareUploadedRepositoryIndex({
+    batchId,
+    repositoryId,
+    fileIds,
+    repositoryName,
+  });
+
+  // Resolve fileId (savedAs) inputs to repository-relative paths when matched
+  const fileIdToRelPath = new Map();
+  for (const invFile of rawRepoIndex.inventory?.files || []) {
+    if (invFile?.fileId && invFile?.identity?.relativePath) {
+      fileIdToRelPath.set(invFile.fileId, invFile.identity.relativePath);
+    }
+  }
+  const normalizedChangedFiles = changedFilesInput.map((item) => fileIdToRelPath.get(item) || item);
+
+  const impactResult = rawRepoIndex.changeImpact.analyzeImpact(
+    {
+      files: normalizedChangedFiles,
+      symbols: changedSymbols,
+      modules: changedModules,
+    },
+    { maxDepth: parsedDepth }
+  );
+
+  return {
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    impactId: `impact-${crypto.randomUUID()}`,
+    repository: {
+      id: resolvedRepositoryId,
+      name: resolvedName,
+      batchId: resolvedBatchId,
+      analyzedAt: new Date().toISOString(),
+      durationMs: Date.now() - startedAt,
+      totalFiles: envelopes.length,
+      succeededFiles: envelopes.length - fileErrors.length,
+      failedFiles: fileErrors.length,
+    },
+    ...impactResult,
+    fileErrors,
+  };
+}
+
 module.exports = {
   AUDIT_SCHEMA_VERSION,
   AuditError,
   runRepositoryAudit,
+  runChangeImpactAnalysis,
 };

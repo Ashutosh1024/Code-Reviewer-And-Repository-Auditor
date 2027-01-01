@@ -3,7 +3,45 @@
 import { useState, useRef, ChangeEvent, FormEvent } from "react";
 import CodeViewer, { CodeNavigationTarget, UploadedFileMetadata } from "./CodeViewer";
 import RepositoryAuditPanel, { RepositoryAuditReport } from "./RepositoryAuditPanel";
-import { API_ENDPOINTS, buildApiUrl } from "../utils/apiConfig";
+import { API_ENDPOINTS, buildApiUrl, safeParseJson } from "../utils/apiConfig";
+
+const MAX_UPLOAD_FILES = 20;
+const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024;
+const ACCEPTED_EXTENSION_SET = new Set([
+  ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+  ".py", ".pyw", ".java", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp",
+  ".go", ".cs", ".rs", ".php", ".kt", ".kts", ".swift",
+  ".json", ".yaml", ".yml", ".toml", ".xml", ".svg", ".md", ".markdown", ".mdown", ".mkdn",
+  ".txt", ".mod", ".gradle", ".csproj",
+]);
+
+function getSelectedFilePath(file: File): string {
+  const fileWithPath = file as File & { webkitRelativePath?: string };
+  return fileWithPath.webkitRelativePath && fileWithPath.webkitRelativePath.trim().length > 0
+    ? fileWithPath.webkitRelativePath
+    : file.name;
+}
+
+function getFileExtension(name: string): string {
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx).toLowerCase() : "";
+}
+
+function validateSelectedFiles(files: File[]): string | null {
+  if (files.length > MAX_UPLOAD_FILES) {
+    return `Too many files selected (${files.length}). Maximum allowed is ${MAX_UPLOAD_FILES} files per upload.`;
+  }
+  for (const file of files) {
+    if (file.size > MAX_UPLOAD_FILE_BYTES) {
+      return `File '${getSelectedFilePath(file)}' exceeds the 5 MB per-file size limit.`;
+    }
+    const ext = getFileExtension(file.name);
+    if (!ACCEPTED_EXTENSION_SET.has(ext)) {
+      return `Unsupported file type '${ext || "unknown"}' for '${getSelectedFilePath(file)}'.`;
+    }
+  }
+  return null;
+}
 
 interface UploadSuccessResponse {
   success: true;
@@ -30,7 +68,11 @@ interface AuditApiErrorResponse {
   error: string;
 }
 
-export default function FileUploader() {
+interface FileUploaderProps {
+  backendConnected?: boolean;
+}
+
+export default function FileUploader({ backendConnected = true }: FileUploaderProps) {
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [successData, setSuccessData] = useState<UploadSuccessResponse | null>(null);
@@ -43,14 +85,16 @@ export default function FileUploader() {
   const auditInFlightRef = useRef<boolean>(false);
   const uploadGenerationRef = useRef<number>(0);
   const codeViewerRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) {
       const filesArray = Array.from(e.target.files);
       uploadGenerationRef.current += 1;
       auditInFlightRef.current = false;
+      const validationError = validateSelectedFiles(filesArray);
       setSelectedFiles(filesArray);
-      setErrorMessage(null);
+      setErrorMessage(validationError);
       setSuccessData(null);
       setIsAuditing(false);
       setAuditResult(null);
@@ -62,6 +106,12 @@ export default function FileUploader() {
   const handleUpload = async (e: FormEvent) => {
     e.preventDefault();
     if (selectedFiles.length === 0 || isUploading) return;
+
+    const validationError = validateSelectedFiles(selectedFiles);
+    if (validationError) {
+      setErrorMessage(validationError);
+      return;
+    }
 
     uploadGenerationRef.current += 1;
     auditInFlightRef.current = false;
@@ -75,11 +125,7 @@ export default function FileUploader() {
 
     const formData = new FormData();
     selectedFiles.forEach((file) => {
-      const fileWithPath = file as File & { webkitRelativePath?: string };
-      const relativePath =
-        fileWithPath.webkitRelativePath && fileWithPath.webkitRelativePath.trim().length > 0
-          ? fileWithPath.webkitRelativePath
-          : file.name;
+      const relativePath = getSelectedFilePath(file);
       formData.append("files", file);
       formData.append("relativePaths", relativePath);
     });
@@ -90,14 +136,15 @@ export default function FileUploader() {
         body: formData,
       });
 
-      const data: UploadSuccessResponse | UploadErrorResponse = await response.json();
+      const data = await safeParseJson<UploadSuccessResponse | UploadErrorResponse>(response);
 
-      if (response.ok && data.success) {
+      if (response.ok && data && data.success) {
         setSuccessData(data as UploadSuccessResponse);
         setSelectedFiles([]);
       } else {
         setErrorMessage(
-          (data as UploadErrorResponse).error || "Failed to upload files."
+          (data && !data.success && data.error) ||
+          `Failed to upload files (status ${response.status}).`
         );
       }
     } catch (err: unknown) {
@@ -144,12 +191,7 @@ export default function FileUploader() {
         }),
       });
 
-      let data: AuditApiSuccessResponse | AuditApiErrorResponse | null = null;
-      try {
-        data = await response.json();
-      } catch {
-        data = null;
-      }
+      const data = await safeParseJson<AuditApiSuccessResponse | AuditApiErrorResponse>(response);
 
       if (requestGeneration !== uploadGenerationRef.current) {
         return;
@@ -160,7 +202,7 @@ export default function FileUploader() {
       } else {
         setAuditErrorMessage(
           (data && !data.success && data.error) ||
-            `Failed to audit repository (status ${response.status}).`
+          `Failed to audit repository (status ${response.status}).`
         );
       }
     } catch (err: unknown) {
@@ -198,10 +240,20 @@ export default function FileUploader() {
           </p>
         </div>
 
+        {!backendConnected && (
+          <div
+            role="status"
+            className="mb-6 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            Backend server appears unreachable. Start the backend API before uploading or auditing files.
+          </div>
+        )}
+
         <form onSubmit={handleUpload} className="space-y-6">
           {/* File Input Box */}
           <div className="border-2 border-dashed border-zinc-300 dark:border-zinc-700 rounded-xl p-8 text-center hover:border-blue-500 dark:hover:border-blue-400 transition-colors">
             <input
+              ref={fileInputRef}
               id="file-input"
               type="file"
               multiple
@@ -246,7 +298,12 @@ export default function FileUploader() {
                 <span>Selected Files ({selectedFiles.length})</span>
                 <button
                   type="button"
-                  onClick={() => setSelectedFiles([])}
+                  onClick={() => {
+                    setSelectedFiles([]);
+                    if (fileInputRef.current) {
+                      fileInputRef.current.value = "";
+                    }
+                  }}
                   disabled={isUploading}
                   className="text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
                 >
@@ -254,12 +311,15 @@ export default function FileUploader() {
                 </button>
               </div>
               <ul className="max-h-40 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-800 text-xs">
-                {selectedFiles.map((file, idx) => (
-                  <li key={idx} className="py-1.5 flex justify-between items-center text-zinc-600 dark:text-zinc-400">
-                    <span className="truncate max-w-xs">{file.name}</span>
-                    <span className="text-zinc-400 ml-2 font-mono">{formatSize(file.size)}</span>
-                  </li>
-                ))}
+                {selectedFiles.map((file, idx) => {
+                  const displayPath = getSelectedFilePath(file);
+                  return (
+                    <li key={idx} className="py-1.5 flex justify-between items-center text-zinc-600 dark:text-zinc-400">
+                      <span className="truncate max-w-xs font-mono" title={displayPath}>{displayPath}</span>
+                      <span className="text-zinc-400 ml-2 font-mono">{formatSize(file.size)}</span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -380,6 +440,7 @@ export default function FileUploader() {
 
             {auditResult && (
               <RepositoryAuditPanel
+                key={auditResult.auditId}
                 audit={auditResult}
                 uploadedFileIds={successData.files.map((file) => file.savedAs)}
                 onNavigateToLocation={(fileId, line) => {

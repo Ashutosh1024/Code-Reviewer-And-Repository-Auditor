@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { API_ENDPOINTS, buildApiUrl } from "../utils/apiConfig";
+import { API_ENDPOINTS, buildApiUrl, safeParseJson } from "../utils/apiConfig";
+import { tokenizeLine, getTokenClassName } from "../utils/syntaxHighlighter";
 
 export interface UploadedFileMetadata {
   originalName: string;
@@ -26,6 +27,8 @@ interface CodeViewerProps {
 
 interface ExtractedContent {
   filename: string;
+  originalName?: string;
+  relativePath?: string | null;
   extension: string;
   size: number;
   bytesRead: number;
@@ -114,8 +117,36 @@ interface AnalysisResult {
     name: string;
     kind: string;
     line: number;
+    type?: string;
+    level?: number;
     location?: object;
   }>;
+  diagnostics?: {
+    parseSuccess?: boolean;
+    diagnosticsCount?: number;
+    items?: Array<{
+      severity?: string;
+      code?: string;
+      message: string;
+      line?: number;
+    }>;
+  };
+  extractedData?: {
+    format?: string;
+    manifest?: {
+      ecosystem?: string;
+      manifestType?: string;
+      status?: string;
+      packageCount?: number;
+      packages?: Array<{
+        name: string;
+        version?: string;
+        declaredVersion?: string | null;
+        lockedVersion?: string | null;
+        scope?: string;
+      }>;
+    };
+  } | null;
 }
 
 export default function CodeViewer({ files, navigationTarget = null }: CodeViewerProps) {
@@ -158,6 +189,7 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
 
   const [error, setError] = useState<string | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [copiedFileId, setCopiedFileId] = useState<string | null>(null);
 
   const [retryTrigger, setRetryTrigger] = useState<number>(0);
 
@@ -190,17 +222,17 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
           buildApiUrl(API_ENDPOINTS.fileContent(fileToFetch.savedAs)),
           { signal: controller.signal }
         );
-        const data = await res.json();
+        const data = await safeParseJson<{ success: boolean; file?: ExtractedContent; error?: string }>(res);
 
         if (!isSubscribed) return;
 
-        if (!res.ok || !data.success) {
-          throw new Error(data.error || "Failed to load file content.");
+        if (!res.ok || !data || !data.success || !data.file) {
+          throw new Error((data && data.error) || `Failed to load file content (status ${res.status}).`);
         }
 
         setContentCache((prev) => ({
           ...prev,
-          [fileToFetch.savedAs]: data.file,
+          [fileToFetch.savedAs]: data.file as ExtractedContent,
         }));
       } catch (err: unknown) {
         if (!isSubscribed) return;
@@ -246,17 +278,17 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
           buildApiUrl(API_ENDPOINTS.fileAnalysis(fileToFetch.savedAs)),
           { signal: controller.signal }
         );
-        const data = await res.json();
+        const data = await safeParseJson<{ success: boolean; analysis?: AnalysisResult; error?: string }>(res);
 
         if (!isSubscribed) return;
 
-        if (!res.ok || !data.success) {
-          throw new Error(data.error || "Failed to analyze file.");
+        if (!res.ok || !data || !data.success || !data.analysis) {
+          throw new Error((data && data.error) || `Failed to analyze file (status ${res.status}).`);
         }
 
         setAnalysisCache((prev) => ({
           ...prev,
-          [fileToFetch.savedAs]: data.analysis,
+          [fileToFetch.savedAs]: data.analysis as AnalysisResult,
         }));
       } catch (err: unknown) {
         if (!isSubscribed) return;
@@ -313,12 +345,46 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
   const isContentLoading = selectedFile ? loadingFileId === selectedFile.savedAs : false;
   const isAnalysisLoading = selectedFile ? loadingAnalysisId === selectedFile.savedAs : false;
 
-  const symbolCount = currentAnalysis?.structure
+  const structureSymbolCount = currentAnalysis?.structure
     ? currentAnalysis.structure.functions.length + currentAnalysis.structure.classes.length
     : 0;
+  const extractedSymbols = Array.isArray(currentAnalysis?.symbols) ? currentAnalysis.symbols : [];
+  const symbolCount =
+    structureSymbolCount > 0 ? structureSymbolCount : extractedSymbols.length;
+  const isManifestFile = currentAnalysis?.supportStatus === "manifest";
+  const manifestData = currentAnalysis?.extractedData?.manifest ?? null;
+  const selectedDisplayPath = selectedFile
+    ? selectedFile.relativePath ||
+      currentContent?.relativePath ||
+      currentAnalysis?.identity?.relativePath ||
+      selectedFile.originalName
+    : "";
+
+  const jumpToOutlineLine = (line: number) => {
+    setActiveTab("code");
+    setHighlightedLine(line);
+  };
+
+  const handleCopyCode = async () => {
+    if (!selectedFile || !currentContent?.content) return;
+    try {
+      await navigator.clipboard.writeText(currentContent.content);
+      const copiedId = selectedFile.savedAs;
+      setCopiedFileId(copiedId);
+      setTimeout(() => {
+        setCopiedFileId((curr) => (curr === copiedId ? null : curr));
+      }, 1500);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
+  };
+
+  const pathSegments = selectedDisplayPath ? selectedDisplayPath.split("/").filter(Boolean) : [];
+  const sourceLines = currentContent ? currentContent.content.split(/\r?\n/) : [];
+  const shouldHighlightSyntax = sourceLines.length <= 4000;
 
   return (
-    <div className="mt-8 rounded-2xl border border-zinc-200 bg-white overflow-hidden shadow-sm dark:border-zinc-800 dark:bg-zinc-900/80">
+    <div className="rounded-2xl border border-zinc-200 bg-white overflow-hidden shadow-xs dark:border-zinc-800 dark:bg-zinc-900/80">
       {/* Header bar */}
       <div className="border-b border-zinc-200 bg-zinc-50/80 px-6 py-4 dark:border-zinc-800 dark:bg-zinc-950/60 flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -360,9 +426,11 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h7" />
             </svg>
             <span>Outline & Metrics</span>
-            {currentAnalysis && currentAnalysis.languageSupported && (
+            {currentAnalysis && (currentAnalysis.languageSupported || symbolCount > 0 || isManifestFile) && (
               <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
-                {symbolCount}
+                {isManifestFile && manifestData?.packageCount != null
+                  ? manifestData.packageCount
+                  : symbolCount}
               </span>
             )}
           </button>
@@ -380,6 +448,7 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
               const isSelected = selectedFile?.savedAs === file.savedAs;
               const hasCachedContent = !!contentCache[file.savedAs];
               const fileAnalysis = analysisCache[file.savedAs];
+              const displayPath = file.relativePath || file.originalName;
 
               return (
                 <li key={file.savedAs}>
@@ -395,7 +464,7 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                       }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono">{file.originalName}</span>
+                      <span className="truncate font-mono" title={displayPath}>{displayPath}</span>
                       <div className="flex items-center gap-1.5 flex-shrink-0">
                         {fileAnalysis && (
                           <span
@@ -427,13 +496,20 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
 
         {/* Right Pane */}
         <div className="md:col-span-3 flex flex-col bg-zinc-950 text-zinc-100">
-          {/* Metadata bar */}
+          {/* Breadcrumb & Metadata bar */}
           {selectedFile && (
-            <div className="flex flex-wrap items-center justify-between border-b border-zinc-800 px-4 py-3 bg-zinc-900/90 text-xs text-zinc-300 gap-2">
-              <div className="flex items-center gap-2">
-                <span className="font-mono font-bold text-white text-sm">
-                  {selectedFile.originalName}
-                </span>
+            <div className="flex flex-wrap items-center justify-between border-b border-zinc-800 px-4 py-3 bg-zinc-900/90 text-xs text-zinc-300 gap-3">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <nav aria-label="File breadcrumb" className="flex flex-wrap items-center gap-1 font-mono text-sm font-semibold text-white">
+                  {pathSegments.map((seg, idx) => (
+                    <span key={`${seg}-${idx}`} className="flex items-center gap-1">
+                      {idx > 0 && <span className="text-zinc-500">/</span>}
+                      <span className={idx === pathSegments.length - 1 ? "text-white" : "text-zinc-400 font-normal"}>
+                        {seg}
+                      </span>
+                    </span>
+                  ))}
+                </nav>
                 {currentAnalysis && (
                   <span className="px-2 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/50 text-[11px] font-mono">
                     {currentAnalysis.language}
@@ -476,6 +552,15 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                     </strong>
                   </span>
                 ) : null}
+                {currentContent && (
+                  <button
+                    type="button"
+                    onClick={handleCopyCode}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 transition-colors"
+                  >
+                    {copiedFileId === selectedFile.savedAs ? "Copied" : "Copy"}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -492,7 +577,7 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                   />
                 </svg>
                 <span>
-                  <strong>Partial content & analysis notice:</strong> File exceeds 1 MB limit and was truncated at{" "}
+                  <strong>Partial content &amp; analysis notice:</strong> File exceeds 5 MB limit and was truncated at{" "}
                   <span className="font-mono font-semibold">
                     {formatSize(currentAnalysis?.bytesRead || currentContent?.bytesRead || 0)}
                   </span>
@@ -506,28 +591,11 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
           {activeTab === "code" && (
             <div className="flex-1 p-4 overflow-auto max-h-[500px]">
               {isContentLoading ? (
-                <div className="flex flex-col items-center justify-center py-20 text-zinc-400 space-y-3">
-                  <svg
-                    className="animate-spin h-6 w-6 text-blue-500"
-                    xmlns="http://www.w3.org/2000/svg"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                  >
-                    <circle
-                      className="opacity-25"
-                      cx="12"
-                      cy="12"
-                      r="10"
-                      stroke="currentColor"
-                      strokeWidth="4"
-                    />
-                    <path
-                      className="opacity-75"
-                      fill="currentColor"
-                      d="M4 12a8 8 0 018-8v8H4z"
-                    />
-                  </svg>
-                  <p className="text-xs">Fetching source code from server...</p>
+                <div className="space-y-2 py-4 animate-pulse" aria-busy="true">
+                  <div className="text-xs text-zinc-400 mb-3">Fetching source code from server...</div>
+                  {Array.from({ length: 12 }).map((_, i) => (
+                    <div key={i} className="h-3.5 rounded bg-zinc-900" style={{ width: `${55 + ((i * 17) % 40)}%` }} />
+                  ))}
                 </div>
               ) : error ? (
                 <div className="flex flex-col items-center justify-center py-16 text-center space-y-4">
@@ -555,22 +623,35 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                 </div>
               ) : currentContent ? (
                 <div className="font-mono text-xs leading-relaxed text-zinc-100 overflow-x-auto">
-                  {currentContent.content.split(/\r?\n/).map((lineText, idx) => {
+                  {sourceLines.map((lineText, idx) => {
                     const lineNumber = idx + 1;
                     const isHighlighted = highlightedLine === lineNumber;
+                    const tokens = shouldHighlightSyntax
+                      ? tokenizeLine(lineText, currentAnalysis?.language || currentContent.extension)
+                      : null;
                     return (
                       <div
                         key={lineNumber}
                         ref={isHighlighted ? highlightedLineRef : null}
-                        className={`flex min-w-max px-2 py-0.5 rounded ${isHighlighted
-                            ? "bg-amber-500/20 border-l-2 border-amber-400"
+                        className={`flex min-w-max px-2 py-0.5 rounded transition-colors ${isHighlighted
+                            ? "bg-amber-500/20 border-l-2 border-amber-400 ring-1 ring-amber-400/30"
                             : "hover:bg-zinc-900/70"
                           }`}
                       >
-                        <span className="w-10 pr-3 text-right select-none text-zinc-500 flex-shrink-0">
+                        <span className="w-12 pr-3 mr-3 border-r border-zinc-800/80 text-right select-none text-zinc-500 flex-shrink-0">
                           {lineNumber}
                         </span>
-                        <span className="whitespace-pre">{lineText.length > 0 ? lineText : " "}</span>
+                        <span className="whitespace-pre">
+                          {lineText.length === 0
+                            ? " "
+                            : tokens
+                            ? tokens.map((tok, tIdx) => (
+                                <span key={tIdx} className={getTokenClassName(tok.kind)}>
+                                  {tok.text}
+                                </span>
+                              ))
+                            : lineText}
+                        </span>
                       </div>
                     );
                   })}
@@ -669,8 +750,38 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                     </div>
                   </div>
 
-                  {/* Structural Information or Unsupported Notice */}
-                  {!currentAnalysis.languageSupported ? (
+                  {/* Structural Information, Manifests, Extracted Config/Doc Outline, or Unsupported Notice */}
+                  {isManifestFile ? (
+                    <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-4 text-xs text-zinc-300 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-zinc-100">
+                          Package / Build Manifest ({currentAnalysis.language})
+                        </span>
+                        <span className="rounded bg-blue-950/70 px-2 py-0.5 font-mono text-[10px] text-blue-300 border border-blue-800/50">
+                          status: {manifestData?.status || "parsed"}
+                        </span>
+                      </div>
+                      {manifestData && Array.isArray(manifestData.packages) && manifestData.packages.length > 0 ? (
+                        <ul className="space-y-1.5 max-h-[240px] overflow-y-auto pr-1">
+                          {manifestData.packages.map((pkg, idx) => (
+                            <li
+                              key={`${pkg.name}-${idx}`}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-1.5 font-mono text-xs"
+                            >
+                              <span className="truncate text-zinc-200">{pkg.name}</span>
+                              <span className="text-[11px] text-emerald-400 flex-shrink-0">
+                                {pkg.lockedVersion || pkg.declaredVersion || pkg.version || "*"}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-zinc-400">
+                          Manifest file parsed cleanly with 0 declared packages.
+                        </p>
+                      )}
+                    </div>
+                  ) : !currentAnalysis.languageSupported ? (
                     <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-4 text-xs text-zinc-400 flex items-start gap-3">
                       <svg className="w-5 h-5 text-zinc-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -681,6 +792,33 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                           Structural extraction is not available for plain text or unrecognized file types. Generic line metrics are displayed above.
                         </div>
                       </div>
+                    </div>
+                  ) : structureSymbolCount === 0 && extractedSymbols.length > 0 ? (
+                    <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-3.5 flex flex-col">
+                      <div className="flex items-center justify-between mb-2">
+                        <h4 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">
+                          Extracted Outline ({extractedSymbols.length})
+                        </h4>
+                      </div>
+                      <ul className="space-y-1.5 overflow-y-auto max-h-[260px] pr-1">
+                        {extractedSymbols.map((sym, idx) => (
+                          <li key={`${sym.name}-${sym.line}-${idx}`}>
+                            <button
+                              type="button"
+                              onClick={() => jumpToOutlineLine(sym.line)}
+                              className="w-full text-left flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 hover:border-blue-700/60 hover:bg-zinc-900 text-xs font-mono transition-colors"
+                            >
+                              <div className="flex items-center gap-2 truncate">
+                                <span className="text-blue-400 text-[11px]">{sym.kind}</span>
+                                <span className="text-zinc-200 truncate">{sym.name}</span>
+                              </div>
+                              <span className="text-[10px] text-blue-400 flex-shrink-0">
+                                L{sym.line}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -698,26 +836,29 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                         ) : (
                           <ul className="space-y-1.5 overflow-y-auto max-h-[260px] pr-1">
                             {currentAnalysis.structure.imports.map((item, idx) => (
-                              <li
-                                key={`${item.source}-${item.line}-${idx}`}
-                                className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 text-xs font-mono"
-                              >
-                                <span className="truncate text-zinc-200" title={item.source}>
-                                  {item.source}
-                                </span>
-                                <div className="flex items-center gap-1.5 flex-shrink-0">
-                                  <span
-                                    className={`text-[10px] px-1.5 py-0.5 rounded font-sans font-medium ${item.isExternal
-                                        ? "bg-blue-950 text-blue-300 border border-blue-900"
-                                        : "bg-amber-950/60 text-amber-300 border border-amber-900/60"
-                                      }`}
-                                  >
-                                    {item.isExternal ? "External" : "Local"}
+                              <li key={`${item.source}-${item.line}-${idx}`}>
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToOutlineLine(item.line)}
+                                  className="w-full text-left flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 hover:border-blue-700/60 hover:bg-zinc-900 text-xs font-mono transition-colors"
+                                >
+                                  <span className="truncate text-zinc-200" title={item.source}>
+                                    {item.source}
                                   </span>
-                                  <span className="text-[10px] text-zinc-500">
-                                    L{item.line}
-                                  </span>
-                                </div>
+                                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                                    <span
+                                      className={`text-[10px] px-1.5 py-0.5 rounded font-sans font-medium ${item.isExternal
+                                          ? "bg-blue-950 text-blue-300 border border-blue-900"
+                                          : "bg-amber-950/60 text-amber-300 border border-amber-900/60"
+                                        }`}
+                                    >
+                                      {item.isExternal ? "External" : "Local"}
+                                    </span>
+                                    <span className="text-[10px] text-blue-400">
+                                      L{item.line}
+                                    </span>
+                                  </div>
+                                </button>
                               </li>
                             ))}
                           </ul>
@@ -739,61 +880,67 @@ export default function CodeViewer({ files, navigationTarget = null }: CodeViewe
                           <ul className="space-y-1.5 overflow-y-auto max-h-[260px] pr-1">
                             {/* Classes */}
                             {currentAnalysis.structure.classes.map((cls, idx) => (
-                              <li
-                                key={`class-${cls.name}-${cls.line}-${idx}`}
-                                className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 text-xs font-mono"
-                              >
-                                <div className="flex items-center gap-1.5 truncate">
-                                  <span className="text-purple-400 font-semibold">class</span>
-                                  <span className="text-zinc-200 font-bold truncate">
-                                    {cls.name}
-                                  </span>
-                                  {cls.extends && (
-                                    <span className="text-zinc-500 text-[11px] truncate">
-                                      extends {cls.extends}
+                              <li key={`class-${cls.name}-${cls.line}-${idx}`}>
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToOutlineLine(cls.line)}
+                                  className="w-full text-left flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 hover:border-blue-700/60 hover:bg-zinc-900 text-xs font-mono transition-colors"
+                                >
+                                  <div className="flex items-center gap-1.5 truncate">
+                                    <span className="text-purple-400 font-semibold">class</span>
+                                    <span className="text-zinc-200 font-bold truncate">
+                                      {cls.name}
                                     </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-1.5 flex-shrink-0">
-                                  {cls.isExported && (
-                                    <span className="text-[9px] px-1 py-0.5 rounded bg-zinc-800 text-zinc-400 font-sans">
-                                      export
+                                    {cls.extends && (
+                                      <span className="text-zinc-500 text-[11px] truncate">
+                                        extends {cls.extends}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                                    {cls.isExported && (
+                                      <span className="text-[9px] px-1 py-0.5 rounded bg-zinc-800 text-zinc-400 font-sans">
+                                        export
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] text-blue-400">
+                                      L{cls.line}
                                     </span>
-                                  )}
-                                  <span className="text-[10px] text-zinc-500">
-                                    L{cls.line}
-                                  </span>
-                                </div>
+                                  </div>
+                                </button>
                               </li>
                             ))}
 
                             {/* Functions */}
                             {currentAnalysis.structure.functions.map((fn, idx) => (
-                              <li
-                                key={`fn-${fn.name}-${fn.line}-${idx}`}
-                                className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 text-xs font-mono"
-                              >
-                                <div className="flex items-center gap-1.5 truncate">
-                                  {fn.isAsync && (
-                                    <span className="text-amber-400 text-[11px]">async</span>
-                                  )}
-                                  <span className="text-blue-400 text-[11px]">
-                                    {fn.kind === "arrow" ? "arrow" : "fn"}
-                                  </span>
-                                  <span className="text-zinc-200 truncate">
-                                    {fn.name}()
-                                  </span>
-                                </div>
-                                <div className="flex items-center gap-1.5 flex-shrink-0">
-                                  {fn.isExported && (
-                                    <span className="text-[9px] px-1 py-0.5 rounded bg-zinc-800 text-zinc-400 font-sans">
-                                      export
+                              <li key={`fn-${fn.name}-${fn.line}-${idx}`}>
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToOutlineLine(fn.line)}
+                                  className="w-full text-left flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/60 border border-zinc-900 hover:border-blue-700/60 hover:bg-zinc-900 text-xs font-mono transition-colors"
+                                >
+                                  <div className="flex items-center gap-1.5 truncate">
+                                    {fn.isAsync && (
+                                      <span className="text-amber-400 text-[11px]">async</span>
+                                    )}
+                                    <span className="text-blue-400 text-[11px]">
+                                      {fn.kind === "arrow" ? "arrow" : "fn"}
                                     </span>
-                                  )}
-                                  <span className="text-[10px] text-zinc-500">
-                                    L{fn.line}
-                                  </span>
-                                </div>
+                                    <span className="text-zinc-200 truncate">
+                                      {fn.name}()
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                                    {fn.isExported && (
+                                      <span className="text-[9px] px-1 py-0.5 rounded bg-zinc-800 text-zinc-400 font-sans">
+                                        export
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] text-blue-400">
+                                      L{fn.line}
+                                    </span>
+                                  </div>
+                                </button>
                               </li>
                             ))}
                           </ul>
