@@ -31,6 +31,8 @@ export function buildApiUrl(endpointPath: string): string {
 export const API_ENDPOINTS = {
   health: "/api/health",
   upload: "/api/upload",
+  uploadZip: "/api/upload/zip",
+  uploadGithub: "/api/upload/github",
   audit: "/api/audit",
   impact: "/api/audit/impact",
   fileContent: (savedAs: string) =>

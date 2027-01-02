@@ -1,53 +1,15 @@
-const crypto = require("crypto");
-const fs = require("fs");
-const path = require("path");
-const { readFileContent, saveFileMetadata, deleteFileMetadata } = require("../services/fileReader");
+const { readFileContent } = require("../services/fileReader");
 const { analyzeCode } = require("../services/codeAnalyzer");
-const { sanitizeRelativePath, sanitizeRepositoryId } = require("../config/supportedExtensions");
+const {
+  buildEntriesFromMultipart,
+  ingestFiles,
+  cleanupUploadedFiles,
+} = require("../services/ingestionService");
+const { ingestZipArchive } = require("../services/zipIngestionService");
+const { importGithubRepository } = require("../services/githubIngestionService");
 
-/**
- * Parses optional `relativePaths` field from multipart request body.
- * Accepts an array of strings, a JSON-encoded array string, or a single string.
- */
-function extractProvidedRelativePaths(body) {
-  if (!body || body.relativePaths === undefined || body.relativePaths === null) {
-    return [];
-  }
-  const raw = body.relativePaths;
-  if (Array.isArray(raw)) {
-    return raw.map((item) => (typeof item === "string" ? item : ""));
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          return parsed.map((item) => (typeof item === "string" ? item : ""));
-        }
-      } catch {
-        // Treat as literal single relative path string
-      }
-    }
-    return [raw];
-  }
-  return [];
-}
-
-/**
- * Cleans up temporary uploaded files and any persisted metadata sidecars when request validation rejects a batch.
- */
-async function cleanupUploadedFiles(files = []) {
-  for (const file of files) {
-    if (!file) continue;
-    if (file.path) {
-      await fs.promises.unlink(file.path).catch(() => {});
-    }
-    const savedName = file.filename || (file.path ? path.basename(file.path) : null);
-    if (savedName) {
-      await deleteFileMetadata(savedName);
-    }
-  }
+function parseBooleanFlag(value) {
+  return value === true || value === "true" || value === "1";
 }
 
 const uploadFiles = async (req, res) => {
@@ -58,54 +20,33 @@ const uploadFiles = async (req, res) => {
     });
   }
 
-  const batchId = crypto.randomUUID();
-  const repositoryId = sanitizeRepositoryId(req.body?.repositoryId, `repo-${batchId}`);
-  const providedPaths = extractProvidedRelativePaths(req.body);
-  const uploadedAt = new Date().toISOString();
-
-  const uploadedFiles = [];
-
   try {
-    for (let i = 0; i < req.files.length; i++) {
-      const file = req.files[i];
-      const fallbackBasename = path.posix.basename(String(file.originalname || file.filename).replace(/\\/g, "/"));
-      const candidatePath = providedPaths[i] && providedPaths[i].trim().length > 0
-        ? providedPaths[i]
-        : file.originalname;
+    const entries = await buildEntriesFromMultipart(req.files, req.body);
+    const result = await ingestFiles({
+      entries,
+      repositoryId: req.body?.repositoryId || null,
+      stripCommonRoot: parseBooleanFlag(req.body?.stripCommonRoot),
+      skipIgnored: true,
+      skipUnsupported: parseBooleanFlag(req.body?.skipUnsupported),
+    });
 
-      const relativePath = sanitizeRelativePath(candidatePath, fallbackBasename);
-      const originalName = path.posix.basename(relativePath);
-      const extension = path.extname(file.filename).toLowerCase();
-
-      const metadata = {
-        repositoryId,
-        batchId,
-        savedAs: file.filename,
-        originalName,
-        relativePath,
-        extension,
-        size: file.size,
-        mimetype: file.mimetype,
-        uploadedAt,
-      };
-
-      await saveFileMetadata(file.filename, metadata);
-
-      uploadedFiles.push({
-        originalName,
-        relativePath,
-        savedAs: file.filename,
-        repositoryId,
-        batchId,
-        size: file.size,
-        mimetype: file.mimetype,
-      });
-    }
+    return res.status(201).json({
+      success: true,
+      message: `${result.count} file(s) uploaded successfully.`,
+      count: result.count,
+      repositoryId: result.repositoryId,
+      batchId: result.batchId,
+      files: result.files,
+      skippedCount: result.skippedCount,
+      skipped: result.skipped,
+      ...(result.strippedRoot ? { strippedRoot: result.strippedRoot } : {}),
+    });
   } catch (error) {
     await cleanupUploadedFiles(req.files);
-    if (error.code === "INVALID_RELATIVE_PATH" || error.code === "INVALID_FILENAME") {
-      return res.status(400).json({
+    if (error.code === "INVALID_RELATIVE_PATH" || error.code === "INVALID_FILENAME" || error.name === "IngestionError") {
+      return res.status(error.statusCode || 400).json({
         success: false,
+        code: error.code,
         error: error.message,
       });
     }
@@ -114,15 +55,6 @@ const uploadFiles = async (req, res) => {
       error: error.message || "Failed to persist uploaded file metadata.",
     });
   }
-
-  return res.status(201).json({
-    success: true,
-    message: `${uploadedFiles.length} file(s) uploaded successfully.`,
-    count: uploadedFiles.length,
-    repositoryId,
-    batchId,
-    files: uploadedFiles,
-  });
 };
 
 const getFileContent = async (req, res) => {
@@ -200,8 +132,98 @@ const getFileAnalysis = async (req, res) => {
   }
 };
 
+const uploadZipArchive = async (req, res) => {
+  if (!req.file || !req.file.path) {
+    return res.status(400).json({
+      success: false,
+      error: "No ZIP archive uploaded. Provide the archive using the 'archive' field.",
+    });
+  }
+
+  try {
+    const result = await ingestZipArchive({
+      zipPath: req.file.path,
+      repositoryId: req.body?.repositoryId || null,
+      stripCommonRoot: req.body?.stripCommonRoot === undefined ? true : parseBooleanFlag(req.body.stripCommonRoot),
+      deleteSourceZip: true,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: `${result.count} file(s) extracted and uploaded successfully from ZIP archive.`,
+      count: result.count,
+      repositoryId: result.repositoryId,
+      batchId: result.batchId,
+      files: result.files,
+      skippedCount: result.skippedCount,
+      skipped: result.skipped,
+      archiveStats: result.archiveStats,
+      ...(result.strippedRoot ? { strippedRoot: result.strippedRoot } : {}),
+    });
+  } catch (error) {
+    if (error.code === "INVALID_RELATIVE_PATH" || error.code === "INVALID_FILENAME" || error.name === "IngestionError") {
+      return res.status(error.statusCode || 400).json({
+        success: false,
+        code: error.code,
+        error: error.message,
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to process ZIP archive.",
+    });
+  }
+};
+
+const importGithubRepoHandler = async (req, res) => {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    return res.status(400).json({
+      success: false,
+      code: "INVALID_GITHUB_URL",
+      error: "Request body must be a JSON object containing repositoryUrl.",
+    });
+  }
+  const { repositoryUrl, ref, repositoryId } = req.body;
+
+  try {
+    const result = await importGithubRepository({
+      repositoryUrl,
+      ref: ref || null,
+      repositoryId: repositoryId || null,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: `${result.count} file(s) imported successfully from GitHub repository ${result.github.owner}/${result.github.repo}@${result.github.ref}.`,
+      count: result.count,
+      repositoryId: result.repositoryId,
+      batchId: result.batchId,
+      files: result.files,
+      skippedCount: result.skippedCount,
+      skipped: result.skipped,
+      archiveStats: result.archiveStats,
+      github: result.github,
+      ...(result.strippedRoot ? { strippedRoot: result.strippedRoot } : {}),
+    });
+  } catch (error) {
+    if (error.code === "INVALID_RELATIVE_PATH" || error.code === "INVALID_FILENAME" || error.name === "IngestionError") {
+      return res.status(error.statusCode || 400).json({
+        success: false,
+        code: error.code,
+        error: error.message,
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to import GitHub repository.",
+    });
+  }
+};
+
 module.exports = {
   uploadFiles,
+  uploadZipArchive,
+  importGithubRepository: importGithubRepoHandler,
   getFileContent,
   getFileAnalysis,
 };

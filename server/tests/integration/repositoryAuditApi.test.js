@@ -7,9 +7,11 @@ const assert = require("assert");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { spawn } = require("child_process");
 const { createTestRunner } = require("../helpers/testRunner");
-const { findUploadedFiles, saveFileMetadata } = require("../../src/services/fileReader");
+const { findUploadedFiles, saveFileMetadata, readFileContent } = require("../../src/services/fileReader");
+const { importGithubRepository } = require("../../src/services/githubIngestionService");
 
 const { runAsyncTest: test, finish } = createTestRunner("Repository Audit API Integration Tests");
 
@@ -420,6 +422,161 @@ export function handleRequest(req: any, db: any) {
         }),
       });
       assert.strictEqual(unknownImpactRes.status, 404);
+    });
+
+    // 7. Phase 4 Cross-Source Acceptance Test: Folder vs ZIP vs GitHub (mocked) yield equivalent audits
+    await test("Cross-source equivalence: Folder, ZIP, and GitHub ingestion produce equivalent repository audit results", async () => {
+      const repoFixtures = [
+        {
+          rel: "package.json",
+          content: '{"name":"cross-source-repo","version":"1.0.0","dependencies":{"express":"^4.19.2"}}\n',
+        },
+        {
+          rel: "src/utils/sqlHelper.js",
+          content: "export function formatName(v) { return String(v).trim(); }\n",
+        },
+        {
+          rel: "src/routes/userApi.js",
+          content: [
+            "import express from 'express';",
+            "import { formatName } from '../utils/sqlHelper';",
+            "export function getUser(req, db) {",
+            "  const name = req.query.name;",
+            "  let tmp = 1; tmp = tmp;",
+            "  return db.query('SELECT * FROM users WHERE name = ' + formatName(name));",
+            "}",
+            "",
+          ].join("\n"),
+        },
+      ];
+
+      function buildEquivZip(rootPrefix, entries) {
+        const localParts = [];
+        const centralParts = [];
+        let offset = 0;
+        for (const item of entries) {
+          const nameBuf = Buffer.from(`${rootPrefix}/${item.rel}`, "utf8");
+          const raw = Buffer.from(item.content, "utf8");
+          const crc = zlib.crc32(raw) >>> 0;
+          const payload = zlib.deflateRawSync(raw);
+          const lfh = Buffer.alloc(30);
+          lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x0800, 6); lfh.writeUInt16LE(8, 8);
+          lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(payload.length, 18); lfh.writeUInt32LE(raw.length, 22); lfh.writeUInt16LE(nameBuf.length, 26);
+          localParts.push(lfh, nameBuf, payload);
+          const cdh = Buffer.alloc(46);
+          cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE((3 << 8) | 20, 4); cdh.writeUInt16LE(20, 6); cdh.writeUInt16LE(0x0800, 8);
+          cdh.writeUInt16LE(8, 10); cdh.writeUInt32LE(crc, 16); cdh.writeUInt32LE(payload.length, 20); cdh.writeUInt32LE(raw.length, 24);
+          cdh.writeUInt16LE(nameBuf.length, 28); cdh.writeUInt32LE(offset, 42);
+          centralParts.push(cdh, nameBuf);
+          offset += lfh.length + nameBuf.length + payload.length;
+        }
+        const cd = Buffer.concat(centralParts);
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+        eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16);
+        return Buffer.concat([...localParts, cd, eocd]);
+      }
+
+      // 1) Folder ingestion (with single selected folder prefix & ignored node_modules entry)
+      const folderForm = new FormData();
+      folderForm.append("repositoryId", "equiv-folder");
+      folderForm.append("stripCommonRoot", "true");
+      for (const fx of repoFixtures) {
+        folderForm.append("files", new Blob([fx.content], { type: "text/plain" }), path.posix.basename(fx.rel));
+        folderForm.append("relativePaths", `picked-folder/${fx.rel}`);
+      }
+      folderForm.append("files", new Blob(["module.exports = {};\n"], { type: "text/plain" }), "dep.js");
+      folderForm.append("relativePaths", "picked-folder/node_modules/pkg/dep.js");
+      const folderUpRes = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: folderForm });
+      assert.strictEqual(folderUpRes.status, 201);
+      const folderBatch = await folderUpRes.json();
+      folderBatch.files.forEach((f) => createdFiles.push(f.savedAs));
+
+      // 2) ZIP ingestion
+      const zipBuf = buildEquivZip("archive-root", repoFixtures);
+      const zipForm = new FormData();
+      zipForm.append("repositoryId", "equiv-zip");
+      zipForm.append("archive", new Blob([zipBuf], { type: "application/zip" }), "equiv.zip");
+      const zipUpRes = await fetch(`${baseUrl}/api/upload/zip`, { method: "POST", body: zipForm });
+      assert.strictEqual(zipUpRes.status, 201);
+      const zipBatch = await zipUpRes.json();
+      zipBatch.files.forEach((f) => createdFiles.push(f.savedAs));
+
+      // 3) GitHub ingestion (mocked archive stream)
+      const ghBuf = buildEquivZip("octo-equiv-main", repoFixtures);
+      const ghBatch = await importGithubRepository(
+        { repositoryUrl: "https://github.com/octo/equiv" },
+        {
+          fetchImpl: async (url) => {
+            if (url === "https://api.github.com/repos/octo/equiv") {
+              return { status: 200, ok: true, headers: new Map(), json: async () => ({ private: false, default_branch: "main" }) };
+            }
+            if (url === "https://codeload.github.com/octo/equiv/zip/main") {
+              return {
+                status: 200,
+                ok: true,
+                headers: new Map(),
+                arrayBuffer: async () => ghBuf.buffer.slice(ghBuf.byteOffset, ghBuf.byteOffset + ghBuf.byteLength),
+              };
+            }
+            throw new Error("Unexpected URL: " + url);
+          },
+        }
+      );
+      ghBatch.files.forEach((f) => createdFiles.push(f.savedAs));
+
+      // Audit all three via HTTP POST /api/audit
+      async function runAuditAndCollect(batch) {
+        const res = await fetch(`${baseUrl}/api/audit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ batchId: batch.batchId, repositoryId: batch.repositoryId }),
+        });
+        assert.strictEqual(res.status, 200);
+        const json = await res.json();
+        const contentsByPath = {};
+        for (const f of batch.files) {
+          const fileData = await readFileContent(f.savedAs);
+          contentsByPath[f.relativePath] = fileData.content;
+        }
+        return { audit: json.audit, contentsByPath };
+      }
+
+      const [folderOut, zipOut, ghOut] = await Promise.all([
+        runAuditAndCollect(folderBatch),
+        runAuditAndCollect(zipBatch),
+        runAuditAndCollect(ghBatch),
+      ]);
+
+      const normalizeSnapshot = ({ audit, contentsByPath }) => ({
+        paths: audit.files.map((f) => f.relativePath).sort(),
+        contentsByPath,
+        totalSymbols: audit.summary.totalSymbols,
+        resolvedDeps: audit.repositoryIndex.dependencies.resolvedGraph.edges
+          .filter((e) => e.resolved)
+          .map((e) => `${e.sourceRelativePath}->${e.targetRelativePath}`)
+          .sort(),
+        staticRules: audit.findings.static.map((f) => `${f.relativePath}:${f.ruleId}`).sort(),
+        securitySinks: audit.findings.security.map((f) => `${f.relativePath}:${f.sinkCategory}:${f.status}`).sort(),
+        cfgStats: audit.summary.controlFlow,
+        dfgStats: audit.summary.dataFlow,
+        moduleCount: audit.repositoryIndex.architecture.modules.length,
+        ecosystems: audit.ecosystem ? [...(audit.ecosystem.detectedEcosystems || [])].sort() : [],
+        activeFrameworkIds: audit.ecosystem ? [...(audit.ecosystem.activeFrameworkIds || [])].sort() : [],
+        packages: audit.ecosystem ? audit.ecosystem.packages.map((p) => p.name).sort() : [],
+      });
+
+      const snapFolder = normalizeSnapshot(folderOut);
+      const snapZip = normalizeSnapshot(zipOut);
+      const snapGithub = normalizeSnapshot(ghOut);
+
+      assert.deepStrictEqual(snapZip, snapFolder, "ZIP audit snapshot must match Folder audit snapshot");
+      assert.deepStrictEqual(snapGithub, snapFolder, "GitHub audit snapshot must match Folder audit snapshot");
+      assert.strictEqual(snapFolder.paths.length, 3);
+      assert.ok(snapFolder.resolvedDeps.includes("src/routes/userApi.js->src/utils/sqlHelper.js"));
+      assert.ok(snapFolder.staticRules.some((r) => r.includes("BUG-SELF-ASSIGNMENT")));
+      assert.ok(snapFolder.securitySinks.some((s) => s.includes("sql_injection")));
+      assert.ok(snapFolder.packages.includes("express"));
     });
   } finally {
     serverProc.kill();

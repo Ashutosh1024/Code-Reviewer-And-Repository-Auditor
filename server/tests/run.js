@@ -11,6 +11,9 @@ const SUITES = [
   // Ingestion
   { file: "unit/ingestion/extractors.test.js", kind: "unit", suite: "ingestion", phase: "foundation" },
   { file: "unit/ingestion/normalizedEnvelope.test.js", kind: "unit", suite: "ingestion", phase: "foundation" },
+  { file: "unit/ingestion/ingestionService.test.js", kind: "unit", suite: "ingestion", phase: "phase4" },
+  { file: "unit/ingestion/zipIngestion.test.js", kind: "unit", suite: "ingestion", phase: "phase4" },
+  { file: "unit/ingestion/githubIngestion.test.js", kind: "unit", suite: "ingestion", phase: "phase4" },
 
   // Indexing & Parsing
   { file: "unit/indexing/repositoryIndexer.test.js", kind: "unit", suite: "indexing", phase: "foundation" },
@@ -93,7 +96,7 @@ function parseArgs(argv) {
     } else if (arg.startsWith("--phase=")) {
       opts.phase = arg.slice("--phase=".length);
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: node tests/run.js [--unit | --integration] [--suite <name>] [--phase <phase1|phase2|phase3|foundation>]");
+      console.log("Usage: node tests/run.js [--unit | --integration] [--suite <name>] [--phase <phase1|phase2|phase3|phase4|foundation>]");
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${arg}`);

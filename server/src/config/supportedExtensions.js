@@ -37,6 +37,95 @@ const ALLOWED_EXTENSIONS = new Set([
   ...MANIFEST_EXTENSIONS,
 ]);
 
+// Standardized Phase 4 repository ingestion limits (backend authoritative)
+const MAX_REPO_FILES = 50;
+const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB per file
+const MAX_REPO_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MB aggregate repository content
+const MAX_ZIP_BYTES = 25 * 1024 * 1024; // 25 MB compressed ZIP archive
+const MAX_ZIP_ENTRIES = 500; // Max ZIP archive entries scanned
+const MAX_COMPRESSION_RATIO = 100; // 100:1 decompression ratio guard
+const MAX_GITHUB_ARCHIVE_BYTES = 25 * 1024 * 1024; // 25 MB downloaded GitHub archive
+const GITHUB_REQUEST_TIMEOUT_MS = 20 * 1000; // 20 seconds GitHub fetch timeout
+
+// Standard build/dependency/VCS directories ignored during repository ingestion
+const IGNORED_DIRECTORY_NAMES = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  ".next",
+  "build",
+  "vendor",
+  "target",
+  "__pycache__",
+  ".venv",
+]);
+
+/**
+ * Returns the first ignored directory segment found in a repository-relative path, or null.
+ * Checks parent directory segments so root filenames are never misclassified as directories.
+ *
+ * @param {string} relativePath
+ * @returns {string | null}
+ */
+function getIgnoredDirectoryMatch(relativePath) {
+  if (!relativePath || typeof relativePath !== "string") return null;
+  const segments = relativePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (segments.length <= 1) return null;
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (IGNORED_DIRECTORY_NAMES.has(segments[i])) {
+      return segments[i];
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips a single shared top-level wrapper directory (such as a selected folder root
+ * or GitHub/ZIP archive folder) only when every accepted path shares that exact root
+ * segment and stripping introduces no path collisions.
+ *
+ * @param {string[]} relativePaths
+ * @returns {{ paths: string[], strippedRoot: string | null }}
+ */
+function stripCommonRootDirectory(relativePaths) {
+  if (!Array.isArray(relativePaths) || relativePaths.length === 0) {
+    return { paths: [], strippedRoot: null };
+  }
+
+  let candidateRoot = null;
+  const stripped = [];
+
+  for (const relPath of relativePaths) {
+    if (typeof relPath !== "string") {
+      return { paths: [...relativePaths], strippedRoot: null };
+    }
+    const slashIdx = relPath.indexOf("/");
+    if (slashIdx <= 0) {
+      return { paths: [...relativePaths], strippedRoot: null };
+    }
+    const rootSegment = relPath.slice(0, slashIdx);
+    const remainder = relPath.slice(slashIdx + 1);
+    if (!remainder) {
+      return { paths: [...relativePaths], strippedRoot: null };
+    }
+    if (candidateRoot === null) {
+      candidateRoot = rootSegment;
+    } else if (rootSegment !== candidateRoot) {
+      return { paths: [...relativePaths], strippedRoot: null };
+    }
+    stripped.push(remainder);
+  }
+
+  // Reject stripping if any distinct original paths would collide afterward
+  const uniqueOriginal = new Set(relativePaths);
+  const uniqueStripped = new Set(stripped);
+  if (uniqueStripped.size !== uniqueOriginal.size) {
+    return { paths: [...relativePaths], strippedRoot: null };
+  }
+
+  return { paths: stripped, strippedRoot: candidateRoot };
+}
+
 /**
  * Normalizes an extension to lowercase with a leading dot.
  * @param {string} ext
@@ -144,9 +233,20 @@ module.exports = {
   GENERIC_TEXT_EXTENSIONS,
   MANIFEST_EXTENSIONS,
   ALLOWED_EXTENSIONS,
+  MAX_REPO_FILES,
+  MAX_FILE_BYTES,
+  MAX_REPO_TOTAL_BYTES,
+  MAX_ZIP_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_COMPRESSION_RATIO,
+  MAX_GITHUB_ARCHIVE_BYTES,
+  GITHUB_REQUEST_TIMEOUT_MS,
+  IGNORED_DIRECTORY_NAMES,
   normalizeExtension,
   isAllowedExtension,
   getAllowedExtensionsList,
+  getIgnoredDirectoryMatch,
+  stripCommonRootDirectory,
   sanitizeRelativePath,
   sanitizeRepositoryId,
 };

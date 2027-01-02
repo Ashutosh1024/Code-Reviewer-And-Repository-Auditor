@@ -15,6 +15,7 @@ const assert = require("assert");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { spawn } = require("child_process");
 
 const treeSitterEngine = require("../../src/parsers/treeSitterEngine");
@@ -514,6 +515,177 @@ async function main() {
         const aJson = await aRes.json();
         assert.strictEqual(aJson.analysis.classification.fileCategory, formatFixtures[idx].cat);
         assert.strictEqual(aJson.analysis.classification.processingStatus, "completed");
+      }
+
+      // G. Task 4.1 Hardening: Partial Multer cleanup, 50-file boundary, 50MB aggregate limit, relativePaths mismatch, ignored dirs & stripCommonRoot
+      const beforeCleanupCheck = new Set(await fs.promises.readdir(uploadsDir));
+      const beforeCleanupMeta = new Set(await fs.promises.readdir(metaDir).catch(() => []));
+
+      // G1. Mixed valid + unsupported extension -> Multer rejects with 400 and leaves zero orphans
+      const mixedExtForm = new FormData();
+      mixedExtForm.append("files", new Blob(["const ok = 1;\n"], { type: "text/javascript" }), "ok.js");
+      mixedExtForm.append("files", new Blob(["bad"], { type: "application/octet-stream" }), "bad.exe");
+      const mixedExtRes = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: mixedExtForm });
+      assert.strictEqual(mixedExtRes.status, 400);
+
+      // G2. Mixed valid + >5MB file -> Multer rejects with 400 and leaves zero orphans
+      const mixedSizeForm = new FormData();
+      mixedSizeForm.append("files", new Blob(["const ok = 1;\n"], { type: "text/javascript" }), "ok.js");
+      mixedSizeForm.append("files", new Blob([Buffer.alloc(5 * 1024 * 1024 + 64, 0x61)]), "toobig.js");
+      const mixedSizeRes = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: mixedSizeForm });
+      assert.strictEqual(mixedSizeRes.status, 400);
+
+      // G3. 51 files exceeds MAX_REPO_FILES (50) -> rejects 400 with zero orphans
+      const over50Form = new FormData();
+      for (let i = 0; i < 51; i++) {
+        over50Form.append("files", new Blob([`export const v${i} = ${i};\n`]), `f${i}.js`);
+      }
+      const over50Res = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: over50Form });
+      assert.strictEqual(over50Res.status, 400);
+
+      // G4. 11 x 4.8 MB (> 50 MB aggregate) -> rejects 400 and cleans all partial files
+      const bigChunk = new Blob([Buffer.alloc(Math.floor(4.8 * 1024 * 1024), 0x61)], { type: "text/javascript" });
+      const overTotalForm = new FormData();
+      for (let i = 0; i < 11; i++) {
+        overTotalForm.append("files", bigChunk, `part${i}.js`);
+        overTotalForm.append("relativePaths", `src/part${i}.js`);
+      }
+      const overTotalRes = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: overTotalForm });
+      assert.strictEqual(overTotalRes.status, 400);
+      const overTotalJson = await overTotalRes.json();
+      assert.strictEqual(overTotalJson.code, "LIMIT_REPO_TOTAL_SIZE");
+
+      // G5. Mismatched relativePaths array -> rejects 400 with zero orphans
+      const mismatchForm = new FormData();
+      mismatchForm.append("files", new Blob(["const a = 1;"]), "a.js");
+      mismatchForm.append("files", new Blob(["const b = 2;"]), "b.js");
+      mismatchForm.append("relativePaths", JSON.stringify(["src/a.js"]));
+      const mismatchRes = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: mismatchForm });
+      assert.strictEqual(mismatchRes.status, 400);
+      const mismatchJson = await mismatchRes.json();
+      assert.strictEqual(mismatchJson.code, "INVALID_RELATIVE_PATHS_COUNT");
+
+      assert.deepStrictEqual(
+        (await fs.promises.readdir(uploadsDir)).filter((f) => !beforeCleanupCheck.has(f)),
+        [],
+        "All rejected uploads (extension, size, count, total size, mismatch) must leave zero orphans in uploads/"
+      );
+      assert.deepStrictEqual(
+        (await fs.promises.readdir(metaDir).catch(() => [])).filter((f) => !beforeCleanupMeta.has(f)),
+        [],
+        "Rejected uploads must leave zero orphans in uploads/.meta/"
+      );
+
+      // G6. Exact 50-file boundary passes (e.g., 50 tiny valid files)
+      const exact50Form = new FormData();
+      exact50Form.append("repositoryId", "boundary-50");
+      for (let i = 0; i < 50; i++) {
+        exact50Form.append("files", new Blob([`export const n${i} = ${i};\n`]), `n${i}.js`);
+        exact50Form.append("relativePaths", `repo-root/src/n${i}.js`);
+      }
+      exact50Form.append("stripCommonRoot", "true");
+      const exact50Res = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: exact50Form });
+      assert.strictEqual(exact50Res.status, 201, "Expected 201 for 50-file boundary");
+      const exact50Json = await exact50Res.json();
+      assert.strictEqual(exact50Json.count, 50);
+      assert.strictEqual(exact50Json.strippedRoot, "repo-root");
+      assert.strictEqual(exact50Json.files[0].relativePath, "src/n0.js");
+      exact50Json.files.forEach((f) => createdFiles.push(f.savedAs));
+
+      // G7. Ignored-directory skipping via POST /api/upload deletes skipped temp disk file while keeping valid file
+      const ignoredForm = new FormData();
+      ignoredForm.append("files", new Blob(["export const keep = 1;\n"]), "keep.js");
+      ignoredForm.append("relativePaths", "src/keep.js");
+      ignoredForm.append("files", new Blob(["module.exports = {};\n"]), "pkg.js");
+      ignoredForm.append("relativePaths", "node_modules/pkg/index.js");
+      const beforeIgnoredUploads = new Set(await fs.promises.readdir(uploadsDir));
+      const ignoredRes = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: ignoredForm });
+      assert.strictEqual(ignoredRes.status, 201);
+      const ignoredJson = await ignoredRes.json();
+      assert.strictEqual(ignoredJson.count, 1);
+      assert.strictEqual(ignoredJson.skippedCount, 1);
+      assert.strictEqual(ignoredJson.files[0].relativePath, "src/keep.js");
+      assert.strictEqual(ignoredJson.skipped[0].reason, "ignored_directory");
+      createdFiles.push(ignoredJson.files[0].savedAs);
+      const addedAfterIgnored = (await fs.promises.readdir(uploadsDir)).filter((f) => !beforeIgnoredUploads.has(f) && f !== ".meta");
+      assert.strictEqual(addedAfterIgnored.length, 1, "Skipped ignored-directory file must not remain on disk");
+
+      // H. Task 4.2: Live POST /api/upload/zip -> POST /api/audit end-to-end verification + invalid archive check
+      function createZipBuffer(entries) {
+        const localParts = [];
+        const centralParts = [];
+        let offset = 0;
+        for (const item of entries) {
+          const nameBuf = Buffer.from(item.name, "utf8");
+          const raw = Buffer.from(item.data, "utf8");
+          const crc = zlib.crc32(raw) >>> 0;
+          const payload = zlib.deflateRawSync(raw);
+          const lfh = Buffer.alloc(30);
+          lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x0800, 6); lfh.writeUInt16LE(8, 8);
+          lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(payload.length, 18); lfh.writeUInt32LE(raw.length, 22); lfh.writeUInt16LE(nameBuf.length, 26);
+          localParts.push(lfh, nameBuf, payload);
+          const cdh = Buffer.alloc(46);
+          cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE((3 << 8) | 20, 4); cdh.writeUInt16LE(20, 6); cdh.writeUInt16LE(0x0800, 8);
+          cdh.writeUInt16LE(8, 10); cdh.writeUInt32LE(crc, 16); cdh.writeUInt32LE(payload.length, 20); cdh.writeUInt32LE(raw.length, 24);
+          cdh.writeUInt16LE(nameBuf.length, 28); cdh.writeUInt32LE(offset, 42);
+          centralParts.push(cdh, nameBuf);
+          offset += lfh.length + nameBuf.length + payload.length;
+        }
+        const cd = Buffer.concat(centralParts);
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+        eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16);
+        return Buffer.concat([...localParts, cd, eocd]);
+      }
+
+      const repoZipBuf = createZipBuffer([
+        { name: "zip-sample-main/package.json", data: '{"name":"zip-sample","version":"1.0.0"}\n' },
+        { name: "zip-sample-main/src/helper.js", data: "export function doubleVal(x) { return x * 2; }\n" },
+        { name: "zip-sample-main/src/app.js", data: "import { doubleVal } from './helper';\nexport function run(req, db) { const q = req.query.q; return db.query('SELECT ' + doubleVal(q)); }\n" },
+        { name: "zip-sample-main/node_modules/x/index.js", data: "module.exports = {};\n" },
+      ]);
+      const zipForm = new FormData();
+      zipForm.append("repositoryId", "zip-e2e-repo");
+      zipForm.append("archive", new Blob([repoZipBuf], { type: "application/zip" }), "zip-sample.zip");
+      const zipRes = await fetch(`${baseUrl}/api/upload/zip`, { method: "POST", body: zipForm });
+      assert.strictEqual(zipRes.status, 201, "Expected 201 Created from POST /api/upload/zip");
+      const zipJson = await zipRes.json();
+      assert.strictEqual(zipJson.count, 3);
+      assert.strictEqual(zipJson.skippedCount, 1);
+      assert.strictEqual(zipJson.strippedRoot, "zip-sample-main");
+      zipJson.files.forEach((f) => createdFiles.push(f.savedAs));
+
+      const zipAuditRes = await fetch(`${baseUrl}/api/audit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId: zipJson.batchId, repositoryId: zipJson.repositoryId }),
+      });
+      assert.strictEqual(zipAuditRes.status, 200);
+      const zipAuditJson = await zipAuditRes.json();
+      assert.strictEqual(zipAuditJson.audit.repository.totalFiles, 3);
+      assert.ok(zipAuditJson.audit.repositoryIndex.dependencies.resolvedGraph.edges.some((e) => e.resolved === true));
+
+      const badArchiveForm = new FormData();
+      badArchiveForm.append("archive", new Blob(["not a zip"], { type: "text/plain" }), "bad.txt");
+      const badArchiveRes = await fetch(`${baseUrl}/api/upload/zip`, { method: "POST", body: badArchiveForm });
+      assert.strictEqual(badArchiveRes.status, 400);
+
+      // I. Task 4.3: Live HTTP POST /api/upload/github rejects SSRF & malformed inputs cleanly offline
+      for (const badPayload of [
+        {},
+        { repositoryUrl: "http://127.0.0.1:5000/api/health" },
+        { repositoryUrl: "https://localhost/owner/repo" },
+        { repositoryUrl: "https://169.254.169.254/latest/meta-data" },
+        { repositoryUrl: "file:///etc/passwd" },
+        { repositoryUrl: "https://user:pass@github.com/owner/repo" },
+        { repositoryUrl: "https://github.com/owner/repo", ref: "../../evil" },
+      ]) {
+        const ghErrRes = await fetch(`${baseUrl}/api/upload/github`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(badPayload),
+        });
+        assert.strictEqual(ghErrRes.status, 400, `Expected 400 for GitHub payload ${JSON.stringify(badPayload)}`);
       }
     } finally {
       serverProc.kill();
